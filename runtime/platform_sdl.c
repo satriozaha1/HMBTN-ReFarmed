@@ -1806,6 +1806,9 @@ void platform_frame(void) {
                     savestate_request(0, savestate_slot());     /* save state (savestate.c; slots in F7) */
                 } else if (ev.key.keysym.scancode == SDL_SCANCODE_F10) {
                     savestate_request(1, savestate_slot());
+                } else if (netplay_active() && (ev.key.keysym.mod & KMOD_SHIFT) &&
+                           ev.key.keysym.scancode >= SDL_SCANCODE_1 && ev.key.keysym.scancode <= SDL_SCANCODE_4) {
+                    netplay_send_emote(ev.key.keysym.scancode - SDL_SCANCODE_1);   /* fork: Shift+1..4 */
                 } else if (ev.key.keysym.scancode >= SDL_SCANCODE_1 && ev.key.keysym.scancode < SDL_SCANCODE_1 + SS_SLOTS &&
                            !(ev.key.keysym.mod & KMOD_CTRL & shortcut_mods) != !(ev.key.keysym.mod & KMOD_ALT & shortcut_mods)) {
                     /* Ctrl+N saves to slot N, Alt+N loads it (not both: AltGr is Ctrl+Alt); N is then F8 / F10's */

@@ -236,6 +236,8 @@ int p2_player_at_door(void);
 void netplay_host(int port);
 void netplay_join(const char *address);
 void netplay_set_delay(int frames);
+void netplay_set_room(const char *code);   /* fork: shared room code, empty = none */
+void netplay_send_emote(int id);           /* fork: Shift+1..4 in co-op */
 int netplay_role(void);           /* 0 off, 1 host, 2 guest */
 int netplay_active(void);
 int netplay_ping_ms(void);        /* smoothed co-op round-trip ms, -1 = none yet */

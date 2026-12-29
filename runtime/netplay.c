@@ -11,10 +11,14 @@
  * plays on copies of the host's cards in saves/netplay, so its own saves are never touched.
  * When the connection drops, each side goes on alone.
  *
- * Fork satriozaha1 (NET_VERSION 5): MSG_PING/MSG_PONG measure the round-trip time once a
+ * Fork satriozaha1 (NET_VERSION 6): MSG_PING/MSG_PONG measure the round-trip time once a
  * second and show it in the co-op status (window title); a RAM-hash mismatch is also
  * appended to netplay-desync.log in the save folder, so a desync leaves evidence behind
- * instead of only a status line. Status messages are in Indonesian in this fork. */
+ * instead of only a status line. Status messages are in Indonesian in this fork.
+ * NET_VERSION 6 adds a room code in the handshake (--room CODE on both sides; a host
+ * with a code refuses guests without it) and MSG_EMOTE (Shift+1..4, shown in the status).
+ * The room code is a shared secret against strangers joining first, not encryption:
+ * traffic stays plaintext, so a private network (Radmin/ZeroTier) is still advised. */
 #include "psx.h"
 #ifdef _WIN32
 #include <winsock2.h>
@@ -37,13 +41,13 @@ typedef int sock_t;
 #define close_sock close
 #endif
 
-#define NET_VERSION 5   /* fork: 5 adds PING/PONG (upstream was 4) */
+#define NET_VERSION 6   /* fork: 5 = PING/PONG, 6 = room code + EMOTE (upstream was 4) */
 #define RING 256                /* frames of input kept (more than any delay) */
 #define HASH_EVERY 60
 #define TIMEOUT_MS 15000
 #define CARDS_TIMEOUT_MS 300000  /* the host waits this long for the friend to get its cards (slow links) */
 
-enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3, MSG_PING = 4, MSG_PONG = 5 };
+enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3, MSG_PING = 4, MSG_PONG = 5, MSG_EMOTE = 6 };
 
 static sock_t sock = INVALID_SOCKET;
 static int role;                /* 0 off, 1 host, 2 guest */
@@ -51,6 +55,7 @@ static int active;              /* connected and in lockstep */
 static int delay = 3;
 static int port = 7845;
 static char host_addr[256];
+static char room_code[32];      /* --room CODE; empty = no code required (host) */
 static uint16_t local_in[RING], remote_in[RING];
 static int remote_upto = -1;    /* remote input known for frames <= this */
 static uint32_t local_hash[RING / HASH_EVERY + 2], remote_hash[RING / HASH_EVERY + 2];
@@ -96,6 +101,15 @@ void netplay_join(const char *a) {
     }
 }
 void netplay_set_delay(int d) { delay = d < 1 ? 1 : d > 30 ? 30 : d; }
+void netplay_set_room(const char *code) {
+    snprintf(room_code, sizeof room_code, "%s", code ? code : "");
+    for (char *c = room_code; *c; c++) if (*c == ' ' || *c == '\n') *c = '_';
+}
+static const char *emote_text(int id) {
+    static const char *t[] = { "Halo!", "Kerja bagus!", "Tolong!", "Istirahat dulu yuk" };
+    return t[id & 3];
+}
+void netplay_send_emote(int id);   /* below, after send_msg */
 
 /* ------------------------------------------------------------------ socket helpers */
 static int closing(void) {      /* the player closed the window while waiting */
@@ -218,6 +232,14 @@ __attribute__((used)) static const char build_tag[] = "HMBTN-BUILD " BUILD_TEXT(
 
 unsigned netplay_build_id(void) { return HMBTN_BUILD_ID; }
 
+void netplay_send_emote(int id) {
+    if (!active) return;
+    send_msg(MSG_EMOTE, 0, 0, (uint32_t)(id & 3));
+    char t[96];
+    snprintf(t, sizeof t, "Coop: kamu: %s", emote_text(id));
+    set_status(t);
+}
+
 static uint32_t ram_hash(void) {
     const uint32_t *w = (const uint32_t *)ram_ptr(0x80000000u);
     uint32_t h = 2166136261u;
@@ -332,7 +354,7 @@ int netplay_start(int *bank, const char *guest_dir) {
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof yes);
     uint32_t me = HMBTN_BUILD_ID;
     if (role == 2) {
-        snprintf(line, sizeof line, "HMBTN-NETPLAY %d %08x\n", NET_VERSION, me);
+        snprintf(line, sizeof line, "HMBTN-NETPLAY %d %08x %s\n", NET_VERSION, me, room_code[0] ? room_code : "-");
         if (!send_all(line, (int)strlen(line)) || !recv_line(line, sizeof line)) { drop("Coop: host tidak merespons"); return 0; }
         if (strncmp(line, "OK ", 3)) {
             unsigned theirs = 0;
@@ -341,6 +363,7 @@ int netplay_start(int *bank, const char *guest_dir) {
                 snprintf(why, sizeof why, "Coop: versi game berbeda (punyamu: %08x, punya host: %08x)", me, theirs);
                 drop(why);
             } else drop(!strcmp(line, "ERR version") ? "Coop: versi game berbeda (keduanya harus memakai build yang sama)"
+                        : !strcmp(line, "ERR room") ? "Coop: kode room salah (samakan --room dengan host)"
                                                      : "Coop: host menolak koneksi");
             return 0;
         }
@@ -369,7 +392,13 @@ int netplay_start(int *bank, const char *guest_dir) {
         snprintf(g_cfg.save_dir, sizeof g_cfg.save_dir, "%s", guest_dir);
     } else {
         unsigned v = 0, h = 0;
-        if (!recv_line(line, sizeof line) || sscanf(line, "HMBTN-NETPLAY %u %x", &v, &h) != 2) { drop("Coop: koneksi tidak valid"); return 0; }
+        char guest_room[32] = "";
+        if (!recv_line(line, sizeof line) || sscanf(line, "HMBTN-NETPLAY %u %x %31s", &v, &h, guest_room) < 2) { drop("Coop: koneksi tidak valid"); return 0; }
+        if (room_code[0] && strcmp(guest_room, room_code)) {
+            send_all("ERR room\n", 9);
+            drop("Coop: teman ditolak, kode room tidak sama");
+            return 0;
+        }
         if (v != NET_VERSION || h != me) {
             char why[160];
             snprintf(line, sizeof line, "ERR version %08x\n", me);
@@ -442,6 +471,10 @@ static void got_msg(const uint8_t *m) {
         int rtt = (int)(uint32_t)((uint32_t)now_ms() - v);
         if (rtt >= 0 && rtt < 10000)
             ping_ms = ping_ms < 0 ? rtt : (ping_ms * 3 + rtt) / 4;
+    } else if (m[0] == MSG_EMOTE) {
+        char t[96];
+        snprintf(t, sizeof t, "Coop: teman: %s", emote_text((int)v));
+        set_status(t);
     } else if (m[0] == MSG_BYE) {
         drop("Coop: teman keluar (main sendiri)");
     }
