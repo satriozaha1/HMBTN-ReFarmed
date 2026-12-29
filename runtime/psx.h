@@ -198,7 +198,7 @@ void quick_set_state(int s);
 #define MACHINE_ADD
 typedef void (*MachineAdd)(const char *name, void *p, size_t n);
 #endif
-extern int g_machine;               /* the machine running now: 0 the first (the game), 1 the second */
+extern int g_machine;               /* the machine running now: 0 the first (the game), 1..3 the others (machine.c) */
 extern int g_mirror;                /* testing: the second runs as the first does, compared each frame */
 void machine_init(void (*boot)(void));
 void machine_parts(MachineAdd add);  /* what a machine keeps (but the GPU's), also for a save state (savestate.c) */
@@ -222,14 +222,21 @@ extern int g_machine_probe;         /* machine_hold: a question run with everyth
 extern int g_spu_effects_only;      /* spu.c: the music not heard (the second machine's sound, the farmers apart) */
 void machine_hold(void);
 void machine_unhold(void);
-void machine_split_request(void);   /* farmer 2 goes through a door (p2.c) */
-int machine_split(void);            /* the farmers are in different places */
+void machine_split_request(int id); /* farmer id goes through a door (p2.c) */
+int machine_split(void);            /* the farmers are in different places (a machine apart is running) */
+int machine_local_split(void);      /* this PC's farmer is in a machine apart (its window shows that) */
+int machine_local_member(void);     /* ... but not that machine's player: its window aims the view at it (p2.c) */
+void machine_member_picture_begin(void);  /* dma.c: the member's own lists are about to be drawn */
+void machine_member_picture_end(void);    /* ... drawn: keep that picture, give the game its GPU back */
+int machine_count(void);            /* machines there are, the first counted (savestate.c) */
 void machine_bring_back(void);
-uint32_t machine_hash(uint32_t h);  /* netplay's RAM hash goes on over the second machine's RAM (apart) */
-extern int g_heard;                 /* the machine heard on this PC: 1 the second (online guest, apart) */
-void p2_away(void);
-void p2_become_player(void);
-void p2_come_back(const uint8_t *b, int beside);
+uint32_t machine_hash(uint32_t h);  /* netplay's RAM hash goes on over every machine apart's RAM */
+extern int g_heard;                 /* the machine heard on this PC (the one its farmer is in) */
+void p2_away_id(int id);
+void p2_become_player_id(int id, int members);
+void p2_come_back_id(const uint8_t *b, const uint8_t *bf, int id, int beside, int src_host);
+int p2_host_id(void);               /* this machine's player: 0 farmer 1, else that farmer */
+int p2_farmer_here(int id);
 void p2view_rejoin(void);
 int machine_split_player(void);
 int p2_player_at_door(void);

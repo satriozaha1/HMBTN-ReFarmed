@@ -85,9 +85,21 @@ static void run_channel(int n) {
          * frame was built in (p2view.c) */
         int route = g_gpu_route;
         if (route == 1) g_gpu_route = 0;
-        gpu_list(addr, g_ram);
+        /* in a machine apart where this PC's farmer is not the player, the second GPU draws
+         * the lists the second view's run built in that machine (p2view.c), not the player's */
+        const uint8_t *ram_apart = route == 2 && machine_local_member() ? p2view_ram() : NULL;
+        if (ram_apart && ram_apart != g_ram) {
+            /* the game's lists first, so its GPU keeps the game's drawing state; the
+             * member's own lists only into its picture (machine.c) */
+            gpu_list(addr, g_ram);
+            machine_member_picture_begin();
+            gpu_list(addr, ram_apart);
+            machine_member_picture_end();
+        } else {
+            gpu_list(addr, g_ram);
+        }
         const uint8_t *ram2 = route == 1 ? p2view_ram() : NULL;
-        int mirror = ram2 == g_ram && !machine_split();
+        int mirror = ram2 == g_ram && !machine_local_split();
         if (route == 1) g_view2_mirror = mirror;
         if (ram2 && !mirror) {
             g_gpu_route = 2;

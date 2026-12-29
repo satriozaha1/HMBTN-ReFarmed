@@ -189,7 +189,7 @@ static int own_field(CPU *c) {
     for (int k = 0; k < 3; k++) MEM_W32(p + 4u * k, MEM_R32(PLAYER_POS + 4u * k));
     c->r[29] = regs[29] - 0x80u;
     c->r[4] = p;
-    c->r[5] = p + 16u;
+    c->r[8] = p + 16u;
     c->r[6] = p + 18u;
     call_addr(c, regs[16] ? 0x8011E090u : 0x800D7EF8u);
     int out = c->r[2] != 0;
@@ -294,7 +294,7 @@ int ship_reach(CPU *c) {
     c->r[4] = s;
     call_addr(c, 0x800CCBE8u);
     c->r[4] = 7;
-    c->r[5] = 1;
+    c->r[8] = 1;
     call_addr(c, 0x8001AF70u);
     memcpy(c->r, regs, sizeof regs);
     c->hi = hi;
@@ -333,7 +333,7 @@ int door_box(uint32_t e, int32_t box[4]) {
 
 int door_reach(CPU *c) {
     static int inside;
-    if (inside || !g_cfg.doorreach || c->r[4] != DOOR_LIST || c->r[5] != PLAYER_POS) return 0;
+    if (inside || !g_cfg.doorreach || c->r[4] != DOOR_LIST || c->r[8] != PLAYER_POS) return 0;
     static const uint32_t at[4] = {14, 18, 20, 24};
     uint16_t kept[50][4];
     uint64_t wide = 0;
@@ -420,7 +420,7 @@ static int stamina_on(void) { return g_cfg.staminabar && glyph_known; }
 
 static uint32_t call4(CPU *c, uint32_t at, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     c->r[4] = a0;
-    c->r[5] = a1;
+    c->r[8] = a1;
     c->r[6] = a2;
     c->r[7] = a3;
     call_addr(c, at);
@@ -493,9 +493,9 @@ int g_clock_draw;
 static uint32_t clock_ot;
 #define FADE_BODY 40                    /* how high the farmer is above its feet */
 #define FADE_HOLD 20                    /* frames it stays see-through after (no blinking) */
-static struct { int x0, y0, x1, y1, seen, on, hold; } fade_at[3];
+static struct { int x0, y0, x1, y1, seen, on, hold; } fade_at[8];
 
-static int fade_slot(void) { return g_machine ? 2 : g_view2_run ? 1 : 0; }
+static int fade_slot(void) { return g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0; }
 
 void hud_fade_anchor(int x, int y, int kind) {
     int i = fade_slot();
@@ -538,14 +538,14 @@ void clock_window(CPU *c) {
         return;
     clock_ot = c->r[4];
     uint32_t sp = c->r[29];
-    if (stamina_on() && (int16_t)c->r[5] == FRAME_X && (int16_t)c->r[6] == FRAME_Y && (int16_t)c->r[7] == FRAME_W
+    if (stamina_on() && (int16_t)c->r[8] == FRAME_X && (int16_t)c->r[6] == FRAME_Y && (int16_t)c->r[7] == FRAME_W
         && (int16_t)MEM_R16(sp + 16) == FRAME_H)
         MEM_W16(sp + 16, FRAME_H + STAMINA_H);
 }
 
 void stamina_window(CPU *c) {
     uint32_t sp = c->r[29];
-    if (stamina_drawing || (int16_t)c->r[5] != CLOCK_X || (int16_t)c->r[6] != CLOCK_Y
+    if (stamina_drawing || (int16_t)c->r[8] != CLOCK_X || (int16_t)c->r[6] != CLOCK_Y
         || (int16_t)c->r[7] != CLOCK_W || (int16_t)MEM_R32(sp + 16) != CLOCK_H + STAMINA_H)
         return;
     MEM_W32(sp + 16, CLOCK_H);          /* the clock's own window keeps its height (and gradient) */
@@ -950,7 +950,7 @@ void shop_count_ask(CPU *c) {
     if (!g_cfg.shopcount || g_view2_run) return;
     int16_t item = (int16_t)c->r[17];
     if ((int16_t)c->r[18] != 0 || item <= 0) return;
-    shop_count_text = (int)(c->r[5] & 0xFFFF);
+    shop_count_text = (int)(c->r[8] & 0xFFFF);
     shop_count_item = item;
 }
 
@@ -1063,7 +1063,7 @@ static void season_layout(CPU *c) {
     memcpy(keep, c->r, sizeof keep);
     for (int k = 0; k < 4; k++) {
         c->r[4] = (uint32_t)k;
-        c->r[5] = SEASON_NAME_BUF;
+        c->r[8] = SEASON_NAME_BUF;
         call_addr(c, SEASON_NAME_AT);
         int n = (int)((c->r[2] - SEASON_NAME_BUF) / 2);
         w[k] = n > 0 ? n * adv - 2 : 0;
@@ -1344,7 +1344,7 @@ static void menu_moving(CPU *c, uint32_t from, int32_t fs, uint32_t to, int32_t 
 }
 
 static int stack_move(CPU *c) {
-    int32_t fs = (int32_t)c->r[4], ts = (int32_t)c->r[5];
+    int32_t fs = (int32_t)c->r[4], ts = (int32_t)c->r[8];
     int16_t fp = (int16_t)c->r[6], tp = (int16_t)c->r[7];
     if (fs == ts && fp == tp) return 0;
     uint32_t from = game_call(c, MENU_PLACE, (uint32_t)fs, (uint32_t)(int32_t)fp, 0, 0);
@@ -1410,7 +1410,7 @@ uint32_t bag_stack_menu_number(uint32_t kind, uint32_t e) {
 }
 
 static int stack_window(CPU *c) {
-    uint32_t fs = c->r[4], ts = c->r[5];
+    uint32_t fs = c->r[4], ts = c->r[8];
     if (fs == ts) return 0;
     uint32_t from = game_call(c, WINDOW_PLACE, fs, 0, 0, 0), to = game_call(c, WINDOW_PLACE, ts, 0, 0, 0);
     if (!carried_item(from) || !carried_item(to)) return 0;
@@ -1563,7 +1563,7 @@ static int amount_move(CPU *c) {
     int go = amount_take();
     if (!go) return 0;
     uint32_t from, to;
-    int most = menu_most(c, (int32_t)c->r[4], (int16_t)c->r[6], (int32_t)c->r[5], (int16_t)c->r[7], &from, &to);
+    int most = menu_most(c, (int32_t)c->r[4], (int16_t)c->r[6], (int32_t)c->r[8], (int16_t)c->r[7], &from, &to);
     if (most < 1) return 0;
     if (go > most) go = most;
     if (go >= how_many(from)) return 0;     /* the whole pile: the usual move */
@@ -1577,7 +1577,7 @@ static int amount_window_move(CPU *c) {
     int go = amount_take();
     if (!go) return 0;
     uint32_t from, to;
-    int most = window_most(c, c->r[4], c->r[5], &from, &to);
+    int most = window_most(c, c->r[4], c->r[8], &from, &to);
     if (most < 1) return 0;
     if (go > most) go = most;
     if (go >= how_many(from)) return 0;
@@ -1721,7 +1721,7 @@ void pile_window_draw(CPU *c) {
  * shows what stays */
 int pile_amount_number(CPU *c) {
     if (!amt_on || amt_drawing || !amount_still()) return 0;
-    int16_t x = (int16_t)c->r[5], y = (int16_t)c->r[6], tx, ty, fx, fy;
+    int16_t x = (int16_t)c->r[8], y = (int16_t)c->r[6], tx, ty, fx, fy;
     amount_xy(amt_ts, &tx, &ty);
     if (x == tx && y == ty) return 1;
     amount_xy(amt_fs, &fx, &fy);

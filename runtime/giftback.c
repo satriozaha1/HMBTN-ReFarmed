@@ -36,8 +36,8 @@
 #define SHOWN 6                     /* the answer for an animal they like */
 
 enum { R_NONE, R_TODAY, R_MOST, R_NOTHING };
-static int why_of[2];             /* the next text is ours (one for each machine, machine.c) */
-#define why why_of[g_machine != 0]
+static int why_of[4];             /* the next text is ours (one for each machine, machine.c) */
+#define why why_of[g_machine]
 
 static int32_t game_var(int v, int person) {
     if (v >= 49 && v < 800) return (int32_t)(MEM_R32(EVENT_BITS + (uint32_t)(v - 48) / 32 * 4) >> ((v - 48) & 31) & 1);
@@ -158,7 +158,7 @@ uint32_t gift_sprite(uint32_t like, int today, uint32_t sprite, int item) {
 /* a save state was loaded: what was waiting for a text is not that state's (the state itself says
  * the villager shows the item, so the game's own line comes) */
 void gift_state_loaded(void) {
-    why_of[0] = why_of[1] = R_NONE;
+    why_of[0] = why_of[1] = why_of[2] = why_of[3] = R_NONE;
 }
 
 /* a text was loaded (80022A94): the words for the animal are written over, the face stays */

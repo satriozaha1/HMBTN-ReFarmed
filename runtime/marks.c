@@ -186,8 +186,8 @@ static void make_icons(void) {
 
 /* the icons into VRAM, once a frame for each run (the second window's has its own GPU) */
 static void send_icons(void) {
-    static uint64_t sent[3] = { ~0ull, ~0ull, ~0ull };
-    int s = g_machine ? 2 : g_view2_run ? 1 : 0;
+    static uint64_t sent[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
+    int s = g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0;
     if (sent[s] == frame_count()) return;
     sent[s] = frame_count();
     if (!made) make_icons();
@@ -206,7 +206,7 @@ static void send_icons(void) {
 
 static uint32_t call4(CPU *c, uint32_t at, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     c->r[4] = a0;
-    c->r[5] = a1;
+    c->r[8] = a1;
     c->r[6] = a2;
     c->r[7] = a3;
     call_addr(c, at);
@@ -412,10 +412,10 @@ static const char *const tv[ICON] = {
     ".##......##." };
 
 static void send_picture(const char *const pic[ICON]) {
-    static uint64_t sent[3] = { ~0ull, ~0ull, ~0ull };
-    static const char *const *last[3];
+    static uint64_t sent[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
+    static const char *const *last[8];
     uint16_t px[ICON][4];
-    int s = g_machine ? 2 : g_view2_run ? 1 : 0;
+    int s = g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0;
     if (sent[s] == frame_count() && last[s] == pic) return;
     sent[s] = frame_count();
     last[s] = pic;
@@ -458,8 +458,8 @@ void marks_state_loaded(void) {
 
 /* the picture over the spot (kind 4000, number id) of the area: lift over its floor, then above
  * pixels higher; front: in front of all the area (the house's model is sorted behind the TV's point) */
-static void spot_mark(CPU *c, int id, int lift, int above, int front, const char *const pic[ICON], uint64_t done[3]) {
-    int s = g_machine ? 2 : g_view2_run ? 1 : 0;
+static void spot_mark(CPU *c, int id, int lift, int above, int front, const char *const pic[ICON], uint64_t done[8]) {
+    int s = g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0;
     if (done[s] == frame_count()) return;  /* the second farmer's sprite too */
     uint32_t e = 0;
     for (uint32_t i = 0; i < SPOT_COUNT && !e; i++) {
@@ -516,7 +516,7 @@ static int tv_shopping_left(void) {
 
 /* after the farmer is drawn */
 void mail_mark(CPU *c) {
-    static uint64_t mail_done[3] = { ~0ull, ~0ull, ~0ull }, tv_done[3] = { ~0ull, ~0ull, ~0ull };
+    static uint64_t mail_done[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull }, tv_done[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
     if (!g_cfg.mailmark && !g_cfg.tvmark) return;
     if (MEM_R32(HELD) & HELD_MASK || MEM_R8(HELD_B)) return;
     if (g_cfg.mailmark && MEM_R8(MAIL_QUEUE + 2) != 0xFF) spot_mark(c, MAILBOX, MAIL_LIFT, MAIL_ABOVE, 0, envelope, mail_done);
@@ -548,7 +548,7 @@ static const char *const badge_letters[][3] = {
     { "N", "G", "E" },              /* en and the others: normal, good, excellent */
 };
 
-static const struct { char ch; const char *rows[5]; } letter_art[] = {
+static const struct { char ch; const char *rows[8]; } letter_art[] = {
     { 'N', { "#...#", "##..#", "#.#.#", "#..##", "#...#" } },
     { 'B', { "####.", "#...#", "####.", "#...#", "####." } },
     { 'O', { ".###.", "#...#", "#...#", "#...#", ".###." } },
@@ -564,10 +564,10 @@ static const char *const *letter_rows(char ch) {
 }
 
 static void send_badges(void) {
-    static uint64_t sent[3] = { ~0ull, ~0ull, ~0ull };
+    static uint64_t sent[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
     static uint16_t px[ICON][3 * CELL / 4];
     static int ready;
-    int s = g_machine ? 2 : g_view2_run ? 1 : 0;
+    int s = g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0;
     if (sent[s] == frame_count()) return;
     sent[s] = frame_count();
     if (!made) make_icons();

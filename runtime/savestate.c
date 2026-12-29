@@ -83,6 +83,7 @@ static int older;                       /* the state read has not the horse's pa
 static uint8_t *buf;                    /* a state: read from the file, or made at the hook */
 static int status = SS_NONE, status_slot;
 static int loadstate_testing;   /* --loadstate: the first load, online too (fork) */
+static int loadstate_done[4];   /* --loadstate with --split: each machine loads the same state once */
 static unsigned serial;
 static int slot;
 static char info[SS_SLOTS][48];
@@ -221,7 +222,7 @@ void savestate_request(int load, int s) {
     if (s < 0 || s >= SS_SLOTS || want >= 0) return;
     status_slot = s;
     if (!init()) { done(SS_ERROR); return; }
-    if (g_split) { done(SS_APART); return; }
+    if (g_split && !(load && loadstate_testing)) { done(SS_APART); return; }
     /* fork: --loadstate (testing) may load online, when every side loads the same state */
     if (load && netplay_active() && !loadstate_testing) { done(SS_ONLINE); return; }
     if (load) {
@@ -319,15 +320,24 @@ static void test_step(void) {
     }
 }
 
+static int loadstate_all_done(void) {
+    for (int m = 0; m < machine_count(); m++) if (!loadstate_done[m]) return 0;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ the hook */
 /* the top of the game's frame loop (80011C80, the delay slot of its first jal) */
 void savestate_point(CPU *c) {
     (void)c;
-    if (g_machine || g_view2_run || g_machine_probe || g_in_exception) return;
+    if (g_view2_run || g_machine_probe || g_in_exception) return;
+    /* the other machines only for --loadstate with --split: each loads the same state as the
+     * first (testing a split session from a state, instead of from the boot) */
+    if (g_machine && !(g_split && g_cfg.load_state > 0 && !loadstate_done[g_machine])) return;
     if (g_cfg.state_test_at) { test_step(); return; }
-    if (g_cfg.load_state > 0) {         /* --loadstate N: the first time here (the title's frames) */
+    if (g_cfg.load_state > 0 && !loadstate_done[g_machine]) {   /* --loadstate N: the first time here */
         int s = g_cfg.load_state - 1;
-        g_cfg.load_state = 0;
+        loadstate_done[g_machine] = 1;
+        if (!g_split || loadstate_all_done()) g_cfg.load_state = 0;
         loadstate_testing = 1;
         savestate_request(1, s);
         if (want < 0) fatal("--loadstate: states/slot%d.state can't be loaded here (%d)", s + 1, status);
@@ -340,6 +350,7 @@ void savestate_point(CPU *c) {
         marks_state_loaded();
         gift_state_loaded();
         done(SS_LOADED);
+        if (loadstate_done[0] && (!g_split || loadstate_all_done())) loadstate_testing = 0;
         LOGI("save state: slot %d loaded (frame %llu)", status_slot + 1, (unsigned long long)frame_count());
         return;
     }

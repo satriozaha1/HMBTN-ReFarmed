@@ -88,8 +88,8 @@ static const struct { uint8_t id; const char *name, *ja; uint16_t face; } people
 #define PEOPLE_N ((int)(sizeof people / sizeof *people))
 #define GIRLS 5                     /* the first five: their hearts are the love's colour */
 
-static int top[3], sel[3], here[3]; /* the first row shown, the cursor, the page shown last frame (per run) */
-static int face_loaded[3] = { -1, -1, -1 };    /* the portrait in VRAM (per run: each has its GPU) */
+static int top[8], sel[8], here[8]; /* the first row shown, the cursor, the page shown last frame (per run) */
+static int face_loaded[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };    /* the portrait in VRAM (per run: each has its GPU) */
 static uint32_t glyph_args[6];      /* a glyph's stack arguments seen last (+16 to +36) */
 static int glyph_known, title_kept;
 static uint8_t kept[TEXT_MAX * 2];
@@ -98,7 +98,7 @@ static void keep(void) { memcpy(kept, &g_ram[TEXT_BUF & 0x1FFFFF], sizeof kept);
 static void put_back(void) { memcpy(&g_ram[TEXT_BUF & 0x1FFFFF], kept, sizeof kept); }
 
 
-static int slot(void) { return g_machine ? 2 : g_view2_run ? 1 : 0; }
+static int slot(void) { return g_view2_run ? (g_machine ? g_machine + 4 : 1) : g_machine ? g_machine + 1 : 0; }
 
 void friends_glyph_seen(CPU *c) {
     for (int i = 0; i < 6; i++) glyph_args[i] = MEM_R32(c->r[29] + 16 + (uint32_t)i * 4);
@@ -107,7 +107,7 @@ void friends_glyph_seen(CPU *c) {
 
 static uint32_t call4(CPU *c, uint32_t at, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     c->r[4] = a0;
-    c->r[5] = a1;
+    c->r[8] = a1;
     c->r[6] = a2;
     c->r[7] = a3;
     call_addr(c, at);
@@ -224,7 +224,7 @@ static const uint16_t own_pal[2][16] = {
 };
 
 static void send_own_pal(void) {
-    static uint64_t sent[3] = { ~0ull, ~0ull, ~0ull };
+    static uint64_t sent[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
     int s = slot();
     if (sent[s] == frame_count()) return;
     sent[s] = frame_count();
@@ -382,7 +382,7 @@ static const char *const icon_art[ICON_N][ICON] = {
 };
 
 static void send_friend_icons(void) {
-    static uint64_t sent[3] = { ~0ull, ~0ull, ~0ull };
+    static uint64_t sent[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
     static uint16_t px[ICON][ICON_N * ICON_CELL / 4], clut[16];
     static int made;
     static const char keys[] = ".#wlmBbtUurygpsG";
@@ -531,7 +531,7 @@ static int face_load(CPU *c, int face) {
 #define ANIMALS_MAX 32
 enum { A_DOG, A_HORSE, A_COW, A_SHEEP, A_HEN };
 
-static int a_top[3], a_sel[3], a_here[3];
+static int a_top[8], a_sel[8], a_here[8];
 
 static int animals_list(uint32_t *recs, int *kinds) {
     int n = 0;
@@ -824,15 +824,15 @@ void birthday_marks(CPU *c) {
 
 /* the day's events asked for (8002261C's entry, a1 the text): the names are put in once it is
  * loaded */
-static int bday_n[3], bday_alone[3];
-static const char *bday_names[3][8];
+static int bday_n[8], bday_alone[8];
+static const char *bday_names[8][8];
 
 void birthday_text_asked(CPU *c) {
     int k = slot();
     bday_n[k] = 0;
     if (!g_cfg.birthdays || c->r[31] != EVENTS_TEXT_RA) return;
     bday_n[k] = born_on((int16_t)MEM_R16(SEASON), (int)MEM_R32(CAL_CURSOR), bday_names[k], 8);
-    bday_alone[k] = c->r[5] == NOTHING_TEXT;
+    bday_alone[k] = c->r[8] == NOTHING_TEXT;
 }
 
 static uint32_t put_bday(uint32_t at, const char *s) {

@@ -34,11 +34,12 @@ int g_view2_run;
 #define BUDGET 2000000u             /* cycles a run may take (the farm's frame takes up to about 330000) */
 #define HOLD 120                    /* frames the second window keeps its picture after a dropped run */
 
-static uint8_t *ram0, *built;       /* the RAM before the run; the RAM the run left */
-static uint8_t scratch0[sizeof g_scratch];
-static uint8_t *gte0, *sched0, *dma0, *p20;
+static uint8_t *built;              /* the RAM the run left */
+static uint8_t *state0;             /* everything a machine keeps (machine_parts), before the run */
+static size_t state_n, state_off;
 static CPU cpu0;
-static int quick0, hud0, held0, item0, menu0;
+static uint32_t scale0;
+static int probe0;
 static int built_ok, last_dropped;
 static uint64_t built_frame, deadline;
 static uint64_t tried_frame;        /* the farm's frame last tried a run (dropped or not) */
@@ -48,15 +49,23 @@ static unsigned runs, dropped;
 static int p2view_built(void);
 static uint64_t rejoin_until;
 
+static void state_size_add(const char *name, void *p, size_t n) {
+    (void)name; (void)p; state_n += n;
+}
+static void state_save_add(const char *name, void *p, size_t n) {
+    (void)name; memcpy(state0 + state_off, p, n); state_off += n;
+}
+static void state_load_add(const char *name, void *p, size_t n) {
+    (void)name; memcpy(p, state0 + state_off, n); state_off += n;
+}
+
 void p2view_init(void) {
     if (g_view2 <= 0) return;
-    ram0 = malloc(sizeof g_ram);
     built = malloc(sizeof g_ram);
-    gte0 = malloc(gte_state_size());
-    sched0 = malloc(sched_state_size());
-    dma0 = malloc(dma_state_size());
-    p20 = malloc(p2_state_size());
-    if (!ram0 || !built || !gte0 || !sched0 || !dma0 || !p20) {
+    state_n = 0;
+    machine_parts(state_size_add);
+    state0 = malloc(state_n);
+    if (!built || !state0) {
         LOGW("second view: not enough memory");
         g_view2 = 0;
         return;
@@ -85,43 +94,43 @@ void p2view_init(void) {
     LOGI("second view: a window for farmer 2 (internal resolution x%d)", view2_gpu_upscale());
 }
 
+/* Everything a machine keeps is put back, not only the RAM/CPU/GTE/scheduler/DMA/p2 subset
+ * this used to save: measured on a dropped run (the mailbox text load, frame 42903 of the
+ * stage 2 tail scenario), the subset left the GTE's PGXP/RTP state and p2's saved buffers
+ * changed on this PC only. The run again must be invisible to the machine, so all of it
+ * goes back; the cycle scale and the machine-probe flag too, since a dropped run longjmps
+ * out of hooks that had set them. */
 static void save(CPU *c) {
-    memcpy(ram0, g_ram, sizeof g_ram);
-    memcpy(scratch0, g_scratch, sizeof g_scratch);
+    state_off = 0;
+    machine_parts(state_save_add);
     cpu0 = *c;
-    gte_save_state(gte0);
-    sched_save_state(sched0);
-    dma_save_state(dma0);
-    p2_save_state(p20);
-    quick0 = quick_state();
-    hud0 = g_hud_call;
-    held0 = g_held_call;
-    item0 = g_item_call;
-    menu0 = g_menu_tile;
+    scale0 = g_cycle_scale;
+    probe0 = g_machine_probe;
 }
 
 static void load(CPU *c) {
-    memcpy(g_ram, ram0, sizeof g_ram);
-    memcpy(g_scratch, scratch0, sizeof g_scratch);
+    state_off = 0;
+    machine_parts(state_load_add);
     *c = cpu0;
-    gte_load_state(gte0);
-    sched_load_state(sched0);
-    dma_load_state(dma0);
-    p2_load_state(p20);
-    quick_set_state(quick0);
-    g_hud_call = hud0;
-    g_held_call = held0;
-    g_item_call = item0;
-    g_menu_tile = menu0;
+    g_cycle_scale = scale0;
+    g_machine_probe = probe0;
 }
 
 /* entry of the farm's frame */
 void p2view_frame(CPU *c) {
-    if (g_view2 <= 0 || g_view2_run || g_machine || machine_split()) return;   /* apart: the second machine draws it */
+    /* apart as its machine's player: its machine draws it. Apart as another farmer in that
+     * machine: the frame is run again here with the view on this PC's farmer, as in the first
+     * machine, and everything it changed is put back */
+    if (g_view2 <= 0 || g_view2_run) return;
+    if (g_machine ? !machine_local_member() : machine_local_split()) return;
     if (p2_menu() >= 0) return;     /* a talk or menu: the game stands still, the windows are held */
+    /* in a machine apart, not while its player is at a door or going through one: the run
+     * again would probe the door with this PC's farmer and leave the machine changed */
+    if (g_machine && (MEM_R32(0x800A0490u) || p2_player_at_door())) return;
     tried_frame = frame_count();
     save(c);
     g_view2_run = 1;
+    int route = g_gpu_route;
     g_gpu_route = 2;
     deadline = c->cycles + BUDGET;
     c->next_event = deadline;
@@ -136,7 +145,7 @@ void p2view_frame(CPU *c) {
         dropped++;
     }
     g_view2_run = 0;
-    g_gpu_route = 1;
+    g_gpu_route = route;
     load(c);
     if (++runs % 1800 == 0) LOGD("second view: %u runs, %u dropped", runs, dropped);
 }
@@ -180,7 +189,18 @@ static void track(void) {
 /* the lists the main loop draws were built by the farm's frame; when it ran last, not long ago.
  * NULL: the last run was dropped, the second window keeps its picture */
 const uint8_t *p2view_ram(void) {
-    if (machine_split()) return g_ram;
+    if (machine_local_member()) {
+        /* a member farmer's lists only while they are fresh: once its menu opens (or a run
+         * is dropped) the built RAM is stale, and drawing its lists in place of the game's
+         * left the second GPU's texture page at the stale list's last page (896 against the
+         * game's 832 in the stage 2 tail scenario); the game then read that GPUSTAT into
+         * its stack on this PC only and desynced at frame 42960. NULL keeps the member's
+         * last picture (machine.c) and the game's own lists reach its GPU (dma.c) */
+        if (!built_ok) return g_ram;
+        if (p2_menu() >= 0 || last_dropped || frame_count() - built_frame > 4) return NULL;
+        return built;
+    }
+    if (machine_local_split()) return g_ram;
     track();
     if (p2_menu() >= 0) return built_ok ? NULL : g_ram;    /* a talk or menu: held */
     if (!built_ok) return g_ram;
@@ -202,7 +222,7 @@ static int p2view_built(void) {
 }
 
 int p2view_held(void) {
-    return g_view2 > 0 && !machine_split() && (frame_count() < rejoin_until || !p2view_ram());
+    return g_view2 > 0 && !machine_local_split() && (frame_count() < rejoin_until || !p2view_ram());
 }
 
 /* Each window shows its own farmer's talks and menus. The game stands still while one is open, so
@@ -211,12 +231,12 @@ int p2view_held(void) {
  * and the game's window keeps its own (platform_sdl.c). */
 /* a scene no farmer started (p2.c): farmer 2's window shows the game's picture too */
 int p2view_scene(void) {
-    return g_view2 > 0 && !machine_split() && p2_scene();
+    return g_view2 > 0 && !machine_local_split() && p2_scene();
 }
 
 int p2view_swapped(void) {
     track();
-    return g_view2 > 0 && !machine_split() && swapped;
+    return g_view2 > 0 && !machine_local_split() && swapped;
 }
 
 /* the farmers meet again (machine.c): the second GPU is given the game's (its VRAM is the game's

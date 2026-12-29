@@ -222,10 +222,11 @@ static void swap_at(uint32_t at, uint32_t n, uint8_t *out, const uint8_t *in) {
 }
 
 static int inside;
-/* The farmers in different places (machine.c): when farmer 2 goes through a door, the second
- * machine takes the game from there with farmer 2 as its player, and farmer 2 is away from this
- * one (not placed, not drawn, no turn) */
-static int away;
+/* The farmers in different places (machine.c, fork stage 2): each machine runs one area, with one
+ * farmer as its player (host_id: 0 = farmer 1, else that farmer's index) and the farmers in the
+ * same area as extra farmers. A farmer in another machine is away here (F[].gone bit 1: not
+ * placed, not drawn, no turn); bit 0 of gone is a farmer whose player left. */
+static int host_id;
 /* on the farm (its map, or a building entered from it): farmer 2 is on its own there only. The farm's
  * map is the one with its ways out (0020, 0048); taking one of them leaves the farm */
 static int on_farm = 1;
@@ -250,7 +251,7 @@ static uint8_t lent_snap[STORAGES_SIZE];
 struct Farmer {
     uint8_t f_me[PLAYER_SIZE], f_globals[GLOBALS_SIZE], f_pad[PAD_SIZE], f_log[INPUT_LOG_SIZE];
     uint8_t f_anims[ANIMS_SIZE];
-    int f_placed, f_ticks, f_owner, f_asked, f_thrown, f_flying, f_loaded, f_fainted, gone;
+    int f_placed, f_ticks, f_owner, f_asked, f_thrown, f_flying, f_loaded, f_fainted, gone; /* gone: 1 left, 2 away in another machine */
     int32_t f_seen_x, f_seen_z;
     uint64_t f_last_tick, f_idle_clock;
     uint16_t f_buttons, f_rested_day, f_area;
@@ -302,6 +303,14 @@ int p2_farmer_count(void) {
     return g_p2_enabled ? 2 : 1;
 }
 static int farmer_active(int i) { return i >= 1 && i < p2_farmer_count() && !F[i].gone; }
+static int farmer_away(int i) { return (F[i].gone & 2) != 0; }
+static void set_away(int i, int on) { F[i].gone = on ? F[i].gone | 2 : F[i].gone & ~2; }
+/* the farmer who is this machine's player (machine.c) */
+int p2_host_id(void) { return host_id; }
+/* farmer id is in this machine (its player, or an extra farmer here) */
+int p2_farmer_here(int id) {
+    return id == host_id || (id >= 1 && id < 4 && !F[id].gone && F[id].f_placed);
+}
 
 static int16_t half(const uint8_t *s, int at) { return (int16_t)(s[at] | s[at + 1] << 8); }
 static void set_half(uint8_t *s, int at, int v) { s[at] = (uint8_t)v; s[at + 1] = (uint8_t)(v >> 8); }
@@ -798,7 +807,7 @@ static int on_trigger(void) {
 }
 
 static void turn(CPU *c) {
-    if (!g_p2_enabled || away || inside || exchanged || !farmer_active(cur)) return;
+    if (!g_p2_enabled || inside || exchanged || !farmer_active(cur)) return;
     if (owner_idx && owner_idx != cur) return;      /* another farmer has the menu/talk */
     uint32_t regs[32], hi = c->hi, lo = c->lo, sp = c->r[29];
     memcpy(regs, c->r, sizeof regs);
@@ -862,14 +871,14 @@ static void turn(CPU *c) {
     thrown_by_p2 |= flying() & ~was_flying;
     /* farmer 2 at a door: would the player's state routine take it through? Asked with
      * everything put back after (machine_hold); through: the machines part (machine.c) */
-    if (!took && cur == 1 && p2_farmer_count() <= 2 && g_split && on_farm && on_trigger()) {
+    if (!took && g_split && on_farm && on_trigger()) {
         machine_hold();
         c->r[4] = PLAYER;
         c->r[29] = sp;
         call_addr(c, DOORS);
         int through = c->r[2] == 1;
         machine_unhold();
-        if (through) machine_split_request();
+        if (through) machine_split_request(cur);
     }
     inside = 0;
     if (took) {
@@ -933,13 +942,13 @@ static void stand_up(CPU *c) {
 
 void p2_tick(CPU *c) {
     cur = 1;
-    /* the player's turn took a door of the farm (the farm's ways out: farmer 2 goes along): farmer
-     * 2 stays where it is, in the second machine (machine.c) */
-    if (g_split && placed && !away && !exchanged && !owner && !doors_before && MEM_R32(FRAME_STATE))
+    /* this machine's player took a door of the farm: the farmers with it stay where they are,
+     * in another machine (machine.c) */
+    if (g_split && !exchanged && !owner_idx && !doors_before && MEM_R32(FRAME_STATE))
         machine_split_player();
-    /* ... a way out of the farm (the town, the mountain): with farmer 2 in the second machine
-     * (inside a building of the farm) farmer 2 comes back to go along (machine.c) */
-    if (!g_view2_run && !doors_before && MEM_R32(FRAME_STATE) && player_on_way_out() && g_split && away && !g_machine)
+    /* ... a way out of the farm (the town, the mountain): farmer 1 leaves, and every farmer in
+     * another machine comes back to go along (machine.c) */
+    if (!g_view2_run && !doors_before && MEM_R32(FRAME_STATE) && player_on_way_out() && g_split && !g_machine)
         machine_bring_back();
     /* on the farm or in one of its buildings: only there do the farmers part, so farmer 2 is on its
      * own there only; it never takes a way out alone (p2_way_out). (The ways out were the farm's mark
@@ -950,7 +959,7 @@ void p2_tick(CPU *c) {
     }
     stand_up(c);
     cur = 1;
-    if (g_p2_enabled && !away)
+    if (g_p2_enabled)
         for (int f = 1; f < p2_farmer_count(); f++) { cur = f; turn(c); }
     cur = 1;
     if (g_view2_run) p2_aim_view();
@@ -1005,7 +1014,7 @@ static void exchange(void) {
  * farmer 2 opened is up, the whole tick is farmer 2's, with all its buttons */
 void p2_tick_begin(void) {
     doors_before = MEM_R32(FRAME_STATE);
-    if (!g_p2_enabled || away) return;
+    if (!g_p2_enabled) return;
     uint64_t now = frame_count();
     for (int i = 1; i < p2_farmer_count(); i++) {
         cur = i;
@@ -1100,7 +1109,6 @@ int p2_drawing(void) { return inside; }
 
 /* the cheats (cheats.c) for farmer 2: never tired, the biggest rucksack, the tools at their most */
 void p2_cheats(int rest, int bag, int tools) {
-    if (away) return;
     for (int f = 1; f < p2_farmer_count(); f++) {
         cur = f;
         if (!farmer_active(f) || !placed) continue;
@@ -1122,7 +1130,7 @@ void p2_cheats(int rest, int bag, int tools) {
 uint32_t p2_x_target(uint32_t kind) {
     /* farmer 2 does not use the bed (the diary): in its turn, and in the second machine, where it
      * is the player (machine.c) */
-    if ((inside || exchanged || (g_machine && away)) && kind + 1 == BED_KIND) return 0xFFFFFFFFu;
+    if ((inside || exchanged || host_id) && kind + 1 == BED_KIND) return 0xFFFFFFFFu;
     return kind;
 }
 
@@ -1137,7 +1145,7 @@ int p2_owner(void) { return g_p2_enabled && owner_idx && F[owner_idx].f_placed &
 static int scene, busy_was;
 static uint64_t p1_pressed, scene_seen = ~0ull;
 int p2_scene(void) {
-    if (!g_p2_enabled || !F[1].f_placed) return 0;
+    if (!g_p2_enabled || (!host_id && !F[1].f_placed && !F[2].f_placed && !F[3].f_placed)) return 0;
     uint64_t now = frame_count();
     if (scene_seen == now) return scene;
     scene_seen = now;
@@ -1166,7 +1174,7 @@ int p2_sfx_quiet(void) {
  * opened), -1 = none. An X that opened nothing is no menu: the windows swapped for that frame
  * (the picture jumped at each press) */
 int p2_menu(void) {
-    if (!g_p2_enabled || !F[1].f_placed) return -1;
+    if (!g_p2_enabled || (!host_id && !F[1].f_placed && !F[2].f_placed && !F[3].f_placed)) return -1;
     uint32_t open = MEM_R32(MENU_FLAGS) & MENU_OPEN;
     if (owner_idx) return 1;
     for (int f = 1; f < 4; f++) if (F[f].f_asked && open) return 1;
@@ -1282,12 +1290,12 @@ static void put_away(int lend) {
 /* farmer 2's player left (online, the guest): its things go to the storages and farmer 2 leaves
  * the game. Between ticks: the player's struct is the player's */
 void p2_leave_player(int id) {
-    if (!g_p2_enabled || id < 1 || id > 3 || F[id].gone) return;
+    if (!g_p2_enabled || id < 1 || id > 3 || (F[id].gone & 1)) return;
     cur = id;
-    put_away(0);
+    if (!farmer_away(id)) put_away(0);   /* away: its machine keeps it standing, things and all */
     lent_n = 0;
     placed = owner = 0;
-    F[id].gone = 1;
+    F[id].gone |= 1;
     if (owner_idx == id) owner_idx = 0;
     cur = 1;
     LOGI("farmer %d left", id + 1);
@@ -1318,7 +1326,7 @@ void p2_return_tools(void) {
     p2_take_back();
     for (int f = 1; f < p2_farmer_count(); f++) {
         cur = f;
-        if (!farmer_active(f)) continue;
+        if (!farmer_active(f) || !placed) continue;
         put_away(1);
         lent_exchanged = exchanged && f == owner_idx;
     }
@@ -1354,7 +1362,7 @@ static void take_back_one(void) {
 }
 
 void p2_take_back(void) {
-    for (int f = 1; f < 4; f++) { cur = f; take_back_one(); }
+    for (int f = 1; f < 4; f++) { cur = f; if (!F[f].gone) take_back_one(); }
     cur = 1;
 }
 
@@ -1362,7 +1370,7 @@ void p2_take_back(void) {
 int p2_stamina(int16_t *now, int16_t *most, int16_t *tired) {
     int id = netplay_active() ? netplay_player_id() : 1;
     if (id < 1) id = 1;
-    if (!g_p2_enabled || !F[id].f_placed || away || exchanged) return 0;
+    if (!g_p2_enabled || id == host_id || !F[id].f_placed || F[id].gone || exchanged) return 0;
     *now = half(F[id].f_me, STAMINA);
     *most = half(F[id].f_me, STAMINA_MAX);
     *tired = half(F[id].f_me, TIRED);
@@ -1376,53 +1384,83 @@ void p2_machine(MachineAdd add) {
     STATE(ADD)
     ADD(saved) ADD(saved_globals) ADD(saved_pad) ADD(saved_log) ADD(saved_view) ADD(saved_anims)
     ADD(p1_led) ADD(trade_vram) ADD(trade_vram_kept) ADD(trade_vram_frame)
-    ADD(su_area) ADD(su_x) ADD(su_z) ADD(su_pending) ADD(away) ADD(doors_before) ADD(on_farm)
+    ADD(su_area) ADD(su_x) ADD(su_z) ADD(su_pending) add("p2.away", &host_id, sizeof host_id); ADD(doors_before) ADD(on_farm)
     /* not p2_scene's: the windows follow it each frame (p2view.c), it is the first's */
 #undef ADD
 }
 
-/* the machines part (machine.c), in the first: farmer 2 is away (its things are the second's) */
-void p2_away(void) {
-    cur = 1;
-    away = 1;
+/* the machines part (machine.c): farmer id is away from this machine (its things are the other
+ * machine's) */
+void p2_away_id(int id) {
+    if (id < 1 || id > 3) return;
+    cur = id;
+    set_away(id, 1);
     placed = owner = asked = 0;
+    if (owner_idx == id) owner_idx = 0;
+    cur = 1;
 }
 
-/* ... and in the second: farmer 2 becomes its player, with farmer 2's buttons (machine.c) */
-void p2_become_player(void) {
-    cur = 1;
+/* ... and in the other machine: farmer id becomes its player, with its buttons (machine.c).
+ * members: the farmers in that machine (bit per farmer); the rest are away there. The farmer who
+ * was the player here (host_id) is away there too: its struct is kept in its F, as it was. */
+void p2_become_player_id(int id, int members) {
+    int was = host_id;
+    cur = id;
     uint32_t pad = MEM_R32(PAD), log = MEM_R32(INPUT_LOG);
     swap_at(pad, PAD_SIZE, saved_pad, my_pad);
     swap_at(log, INPUT_LOG_SIZE, saved_log, my_log);
     swap_globals(saved_globals, my_globals);
     swap_in();
-    away = 1;
+    if (was >= 1 && was <= 3 && was != id) {
+        memcpy(F[was].f_me, saved, PLAYER_SIZE);
+        memcpy(F[was].f_anims, saved_anims, ANIMS_SIZE);
+        memcpy(F[was].f_globals, saved_globals, GLOBALS_SIZE);
+        memcpy(F[was].f_pad, saved_pad, PAD_SIZE);
+        memcpy(F[was].f_log, saved_log, INPUT_LOG_SIZE);
+    }
+    host_id = id;
+    for (int f = 1; f < 4; f++) {
+        int here = f != id && (members & (1 << f)) && !(F[f].gone & 1);
+        set_away(f, !here);
+        if (!here) { F[f].f_placed = F[f].f_owner = F[f].f_asked = 0; }
+    }
     placed = owner = asked = 0;
+    owner_idx = 0;
+    exchanged = 0;
+    cur = 1;
 }
 
-/* the machines meet again (machine.c): farmer 2 comes back from the second machine (b: its RAM)
- * where it is there, as it is there (its struct, its animations, the globals, pad and input log
- * its turn keeps), in the player's area (the same map): it is not placed again beside the player */
-void p2_come_back(const uint8_t *b, int beside) {
-    cur = 1;
+/* the machines meet again (machine.c): farmer id comes back from the other machine (b: its RAM,
+ * bf: its F array) where it is there, as it is there, in this machine's area (the same map): it
+ * is not placed again beside the player. src_host: the other machine's player; that farmer's
+ * struct is the player's in b, the others' are in bf. */
+void p2_come_back_id(const uint8_t *b, const uint8_t *bf, int id, int beside, int src_host) {
+    if (id < 1 || id > 3) return;
+    cur = id;
+    if (id != src_host && bf) {
+        memcpy(&F[id], bf + (size_t)id * sizeof F[id], sizeof F[id]);
+    } else {
 #define AT(a) (b + ((a) & 0x1FFFFF))
-    uint32_t at;
-    memcpy(me, AT(PLAYER), PLAYER_SIZE);
-    memcpy(my_anims, AT(ANIMS), ANIMS_SIZE);
-    uint32_t k = 0;
-    for (size_t g = 0; g < sizeof GLOBALS / sizeof *GLOBALS; g++) {
-        memcpy(my_globals + k, AT(GLOBALS[g].at), GLOBALS[g].size);
-        k += GLOBALS[g].size;
-    }
-    memcpy(&at, AT(PAD), 4);
-    memcpy(my_pad, AT(at), PAD_SIZE);
-    memcpy(&at, AT(INPUT_LOG), 4);
-    memcpy(my_log, AT(at), INPUT_LOG_SIZE);
+        uint32_t at;
+        memcpy(me, AT(PLAYER), PLAYER_SIZE);
+        memcpy(my_anims, AT(ANIMS), ANIMS_SIZE);
+        uint32_t k = 0;
+        for (size_t g = 0; g < sizeof GLOBALS / sizeof *GLOBALS; g++) {
+            memcpy(my_globals + k, AT(GLOBALS[g].at), GLOBALS[g].size);
+            k += GLOBALS[g].size;
+        }
+        memcpy(&at, AT(PAD), 4);
+        memcpy(my_pad, AT(at), PAD_SIZE);
+        memcpy(&at, AT(INPUT_LOG), 4);
+        memcpy(my_log, AT(at), INPUT_LOG_SIZE);
 #undef AT
-    away = owner = exchanged = asked = loaded = 0;
+    }
+    set_away(id, 0);
+    owner = asked = loaded = 0;
+    lent_n = 0;
     placed = 1;
     area = (uint16_t)MEM_R16(AREA);
-    if (beside) {               /* the player left the farm: placed beside the player where it arrives */
+    if (beside) {               /* farmer 1 left the farm: placed beside the player where it arrives */
         area = 0xFFFF;
         loaded = 1;
     }
@@ -1430,14 +1468,15 @@ void p2_come_back(const uint8_t *b, int beside) {
     seen_z = (int32_t)MEM_R32(POS + 8);
     last_tick = frame_count();
     tiredness();
+    cur = 1;
 }
 
-/* entry of the doors routine (800CD9A0): in the second machine farmer 2 is the player, and does
+/* entry of the doors routine (800CD9A0): in another machine its farmer is the player, and does
  * not take the farm's ways out alone either (it went to the town; the game froze there once).
  * 1: answered "nothing here" (2, as the routine answers where there is no door: 0 is "busy", and
  * farmer 2 stood still at the way out) */
 int p2_way_out(CPU *c) {
-    if (!g_machine || !away) return 0;
+    if (!host_id) return 0;
     int32_t x = (int32_t)MEM_R32(POS), z = (int32_t)MEM_R32(POS + 8);
     for (uint32_t i = 0; i < TRIGGERS_N; i++) {
         uint32_t e = TRIGGERS + i * 44;
@@ -1451,9 +1490,11 @@ int p2_way_out(CPU *c) {
     return 0;
 }
 
-/* the player (in its place) is at a door that farmer 2 may stay behind (machine.c keeps the farm's
- * frame's start, in case the player goes through): farmer 2 here, free */
+/* this machine's player is at a door that the farmers with it may stay behind (machine.c keeps
+ * the farm's frame's start, in case the player goes through): a farmer here beside it, free */
 int p2_player_at_door(void) {
-    return g_p2_enabled && p2_farmer_count() <= 2 && F[1].f_placed && !away && !exchanged &&
-           !owner_idx && !trade_who && on_farm && on_trigger();
+    if (!g_p2_enabled || exchanged || owner_idx || trade_who || !on_farm || !on_trigger()) return 0;
+    for (int f = 1; f < p2_farmer_count(); f++)
+        if (farmer_active(f) && F[f].f_placed) return 1;
+    return 0;
 }
