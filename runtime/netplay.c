@@ -9,7 +9,12 @@
  *
  * One TCP connection; after the handshake every message is 12 bytes (see send_msg). The guest
  * plays on copies of the host's cards in saves/netplay, so its own saves are never touched.
- * When the connection drops, each side goes on alone. */
+ * When the connection drops, each side goes on alone.
+ *
+ * Fork satriozaha1 (NET_VERSION 5): MSG_PING/MSG_PONG measure the round-trip time once a
+ * second and show it in the co-op status (window title); a RAM-hash mismatch is also
+ * appended to netplay-desync.log in the save folder, so a desync leaves evidence behind
+ * instead of only a status line. Status messages are in Indonesian in this fork. */
 #include "psx.h"
 #ifdef _WIN32
 #include <winsock2.h>
@@ -32,13 +37,13 @@ typedef int sock_t;
 #define close_sock close
 #endif
 
-#define NET_VERSION 4
+#define NET_VERSION 5   /* fork: 5 adds PING/PONG (upstream was 4) */
 #define RING 256                /* frames of input kept (more than any delay) */
 #define HASH_EVERY 60
 #define TIMEOUT_MS 15000
 #define CARDS_TIMEOUT_MS 300000  /* the host waits this long for the friend to get its cards (slow links) */
 
-enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3 };
+enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3, MSG_PING = 4, MSG_PONG = 5 };
 
 static sock_t sock = INVALID_SOCKET;
 static int role;                /* 0 off, 1 host, 2 guest */
@@ -53,6 +58,8 @@ static int local_hash_f[RING / HASH_EVERY + 2], remote_hash_f[RING / HASH_EVERY 
 static char status[96];
 static int status_dirty;
 static int desynced;
+static int desync_logged;       /* mismatches written to netplay-desync.log (capped) */
+static int ping_ms = -1;        /* smoothed round-trip time, -1 = not measured yet */
 static uint8_t rx[64];
 static int rx_n;
 
@@ -69,6 +76,7 @@ const char *netplay_status(int *changed) {
 
 int netplay_role(void) { return role; }
 int netplay_active(void) { return active; }
+int netplay_ping_ms(void) { return active ? ping_ms : -1; }
 
 /* --host PORT / --join ADDRESS[:PORT] / --netdelay N */
 void netplay_host(int p) { role = 1; if (p > 0) port = p; }
@@ -186,7 +194,7 @@ static void send_msg(int type, uint16_t buttons, uint32_t frame, uint32_t value)
     uint8_t m[12] = { (uint8_t)type, 0, (uint8_t)buttons, (uint8_t)(buttons >> 8) };
     put32(m + 4, frame);
     put32(m + 8, value);
-    if (active && !send_all(m, 12)) drop("Coop: a conexão caiu (jogando sozinho)");
+    if (active && !send_all(m, 12)) drop("Coop: koneksi putus (main sendiri)");
 }
 
 static void drop(const char *why) {
@@ -194,6 +202,7 @@ static void drop(const char *why) {
     sock = INVALID_SOCKET;
     if (active && role == 1) p2_leave();    /* the friend's farmer goes, its tools back in the chest */
     active = 0;
+    ping_ms = -1;
     set_status(why);
 }
 
@@ -254,11 +263,11 @@ static int host_accept(void) {
     a.sin6_port = htons((uint16_t)port);
     if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 1) != 0) {
         close_sock(ls);
-        snprintf(t, sizeof t, "Coop: a porta %d está em uso", port);
+        snprintf(t, sizeof t, "Coop: port %d sedang dipakai", port);
         set_status(t);
         return 0;
     }
-    snprintf(t, sizeof t, "Coop: esperando o amigo entrar (porta %d)...", port);
+    snprintf(t, sizeof t, "Coop: menunggu teman masuk (port %d)...", port);
     set_status(t);
     for (;;) {
         fd_set r;
@@ -282,10 +291,10 @@ static int guest_connect(void) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     snprintf(ps, sizeof ps, "%d", port);
-    snprintf(t, sizeof t, "Coop: conectando a %s:%d...", host_addr, port);
+    snprintf(t, sizeof t, "Coop: menghubungkan ke %s:%d...", host_addr, port);
     set_status(t);
     for (int tries = 0; tries < 20 && !closing(); tries++) {   /* the host may still be starting */
-        if (getaddrinfo(host_addr, ps, &hints, &res) != 0) { set_status("Coop: endereço não encontrado"); return 0; }
+        if (getaddrinfo(host_addr, ps, &hints, &res) != 0) { set_status("Coop: alamat tidak ditemukan"); return 0; }
         for (ai = res; ai; ai = ai->ai_next) {
             sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (sock == INVALID_SOCKET) continue;
@@ -303,7 +312,7 @@ static int guest_connect(void) {
 #endif
         }
     }
-    set_status("Coop: não deu para conectar ao anfitrião");
+    set_status("Coop: tidak bisa menghubungi host");
     return 0;
 }
 
@@ -315,7 +324,7 @@ int netplay_start(int *bank, const char *guest_dir) {
     int yes = 1;
 #ifdef _WIN32
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { set_status("Coop: rede indisponível"); return 0; }
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { set_status("Coop: jaringan tidak tersedia"); return 0; }
 #else
     signal(SIGPIPE, SIG_IGN);
 #endif
@@ -324,49 +333,49 @@ int netplay_start(int *bank, const char *guest_dir) {
     uint32_t me = HMBTN_BUILD_ID;
     if (role == 2) {
         snprintf(line, sizeof line, "HMBTN-NETPLAY %d %08x\n", NET_VERSION, me);
-        if (!send_all(line, (int)strlen(line)) || !recv_line(line, sizeof line)) { drop("Coop: o anfitrião não respondeu"); return 0; }
+        if (!send_all(line, (int)strlen(line)) || !recv_line(line, sizeof line)) { drop("Coop: host tidak merespons"); return 0; }
         if (strncmp(line, "OK ", 3)) {
             unsigned theirs = 0;
             if (sscanf(line, "ERR version %x", &theirs) == 1) {     /* the host's version (older hosts: none) */
                 char why[160];
-                snprintf(why, sizeof why, "Coop: versões diferentes do jogo (a sua: %08x, a do anfitrião: %08x)", me, theirs);
+                snprintf(why, sizeof why, "Coop: versi game berbeda (punyamu: %08x, punya host: %08x)", me, theirs);
                 drop(why);
-            } else drop(!strcmp(line, "ERR version") ? "Coop: versões diferentes do jogo (os dois precisam do mesmo .exe)"
-                                                     : "Coop: o anfitrião recusou a conexão");
+            } else drop(!strcmp(line, "ERR version") ? "Coop: versi game berbeda (keduanya harus memakai build yang sama)"
+                                                     : "Coop: host menolak koneksi");
             return 0;
         }
         int d = 0, b = 1;
         sscanf(line + 3, "%d %d", &d, &b);
         netplay_set_delay(d);
         *bank = b;
-        if (!recv_line(line, sizeof line)) { drop("Coop: conexão perdida"); return 0; }
+        if (!recv_line(line, sizeof line)) { drop("Coop: koneksi terputus"); return 0; }
         apply_settings(line);
-        set_status("Coop: recebendo os saves do anfitrião...");
+        set_status("Coop: menerima save dari host...");
         for (int i = 0; i < CARD_BANKS; i++) {      /* the host's cards, into saves/netplay */
             uint8_t n4[4];
             char p[1200];
-            if (!recv_all(n4, 4)) { drop("Coop: conexão perdida"); return 0; }
+            if (!recv_all(n4, 4)) { drop("Coop: koneksi terputus"); return 0; }
             uint32_t n = get32(n4);
             card_name(p, sizeof p, guest_dir, i);
             if (n == 0) { remove(p); continue; }
-            if (n > (1u << 20)) { drop("Coop: dados inválidos"); return 0; }
+            if (n > (1u << 20)) { drop("Coop: data tidak valid"); return 0; }
             uint8_t *data = malloc(n);
-            if (!recv_all(data, (int)n)) { free(data); drop("Coop: conexão perdida"); return 0; }
+            if (!recv_all(data, (int)n)) { free(data); drop("Coop: koneksi terputus"); return 0; }
             FILE *f = fopen(p, "wb");
             if (f) { fwrite(data, 1, n, f); fclose(f); }
             free(data);
         }
-        if (!send_all("READY\n", 6)) { drop("Coop: conexão perdida"); return 0; }
+        if (!send_all("READY\n", 6)) { drop("Coop: koneksi terputus"); return 0; }
         snprintf(g_cfg.save_dir, sizeof g_cfg.save_dir, "%s", guest_dir);
     } else {
         unsigned v = 0, h = 0;
-        if (!recv_line(line, sizeof line) || sscanf(line, "HMBTN-NETPLAY %u %x", &v, &h) != 2) { drop("Coop: conexão inválida"); return 0; }
+        if (!recv_line(line, sizeof line) || sscanf(line, "HMBTN-NETPLAY %u %x", &v, &h) != 2) { drop("Coop: koneksi tidak valid"); return 0; }
         if (v != NET_VERSION || h != me) {
             char why[160];
             snprintf(line, sizeof line, "ERR version %08x\n", me);
             send_all(line, (int)strlen(line));
             if (v != NET_VERSION) h = 0;    /* another co-op protocol: its build id means nothing here */
-            snprintf(why, sizeof why, "Coop: o amigo tem outra versão do jogo (a sua: %08x, a do amigo: %08x)", me, h);
+            snprintf(why, sizeof why, "Coop: temanmu memakai versi game lain (punyamu: %08x, punya teman: %08x)", me, h);
             drop(why);
             return 0;
         }
@@ -374,7 +383,7 @@ int netplay_start(int *bank, const char *guest_dir) {
         send_all(line, (int)strlen(line));
         settings_line(line, sizeof line);
         send_all(line, (int)strlen(line));
-        set_status("Coop: mandando os saves para o amigo...");
+        set_status("Coop: mengirim save ke teman...");
         for (int i = 0; i < CARD_BANKS; i++) {
             char p[1200];
             uint8_t n4[4];
@@ -393,13 +402,13 @@ int netplay_start(int *bank, const char *guest_dir) {
             }
             if (f) fclose(f);
             put32(n4, (uint32_t)n);
-            if (!send_all(n4, 4) || (n && !send_all(data, (int)n))) { drop("Coop: conexão perdida"); return 0; }
+            if (!send_all(n4, 4) || (n && !send_all(data, (int)n))) { drop("Coop: koneksi terputus"); return 0; }
             if (data && i != *bank - 1) free(data);
         }
         /* the game starts once the friend has all of them: with several saves that is half a
          * megabyte, which a slow link takes longer than TIMEOUT_MS to carry */
         if (!recv_line_wait(line, sizeof line, CARDS_TIMEOUT_MS) || strcmp(line, "READY")) {
-            drop("Coop: o amigo não recebeu os saves (conexão perdida)");
+            drop("Coop: teman tidak menerima save (koneksi terputus)");
             return 0;
         }
     }
@@ -411,7 +420,7 @@ int netplay_start(int *bank, const char *guest_dir) {
     g_cfg.allow_fast_forward = 0;   /* Tab would only make the other side wait */
     active = 1;
     atexit(netplay_quit);           /* the game quits with exit(): tell the other side */
-    snprintf(line, sizeof line, "Coop: %s (atraso %d)", role == 1 ? "o amigo entrou" : "conectado ao anfitrião", delay);
+    snprintf(line, sizeof line, "Coop: %s (delay %d frame)", role == 1 ? "teman terhubung" : "terhubung ke host", delay);
     set_status(line);
     { extern int g_p2_online; g_p2_online = role; }   /* whose menu sounds are heard (p2.c) */
     return 1;
@@ -427,15 +436,21 @@ static void got_msg(const uint8_t *m) {
         int k = (int)(f / HASH_EVERY) % (RING / HASH_EVERY + 2);
         remote_hash[k] = v;
         remote_hash_f[k] = (int)f;
+    } else if (m[0] == MSG_PING) {
+        send_msg(MSG_PONG, 0, f, v);        /* echo the sender's timestamp straight back */
+    } else if (m[0] == MSG_PONG) {
+        int rtt = (int)(uint32_t)((uint32_t)now_ms() - v);
+        if (rtt >= 0 && rtt < 10000)
+            ping_ms = ping_ms < 0 ? rtt : (ping_ms * 3 + rtt) / 4;
     } else if (m[0] == MSG_BYE) {
-        drop("Coop: o amigo saiu (jogando sozinho)");
+        drop("Coop: teman keluar (main sendiri)");
     }
 }
 
 static void pump(void) {
     while (active) {
         int k = recv(sock, (char *)rx + rx_n, (int)sizeof rx - rx_n, 0);
-        if (k == 0) { drop("Coop: o amigo saiu (jogando sozinho)"); return; }
+        if (k == 0) { drop("Coop: teman keluar (main sendiri)"); return; }
         if (k < 0) {
 #ifdef _WIN32
             if (WSAGetLastError() == WSAEWOULDBLOCK) return;
@@ -443,7 +458,7 @@ static void pump(void) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
 #endif
             /* also when the other side quit while our buttons were still on the way (a reset) */
-            drop("Coop: o amigo saiu ou a conexão caiu (jogando sozinho)");
+            drop("Coop: teman keluar atau koneksi putus (main sendiri)");
             return;
         }
         rx_n += k;
@@ -457,11 +472,25 @@ static void pump(void) {
 static void check_hash(int f) {
     int k = (f / HASH_EVERY) % (RING / HASH_EVERY + 2);
     if (local_hash_f[k] != f || remote_hash_f[k] != f) return;
-    if (local_hash[k] != remote_hash[k] && !desynced) {
-        char t[96];
-        desynced = 1;
-        snprintf(t, sizeof t, "Coop: os dois jogos ficaram diferentes (quadro %d)", f);
-        set_status(t);
+    if (local_hash[k] != remote_hash[k]) {
+        if (desync_logged < 100) {          /* evidence, not just a status line */
+            char path[1200];
+            snprintf(path, sizeof path, "%s/netplay-desync.log", g_cfg.save_dir);
+            FILE *log = fopen(path, "a");
+            if (log) {
+                fprintf(log, "desync frame=%d role=%s delay=%d ping_ms=%d build=%08x local=%08x remote=%08x\n",
+                        f, role == 1 ? "host" : "guest", delay, ping_ms,
+                        netplay_build_id(), local_hash[k], remote_hash[k]);
+                fclose(log);
+            }
+            desync_logged++;
+        }
+        if (!desynced) {
+            char t[96];
+            desynced = 1;
+            snprintf(t, sizeof t, "Coop: kedua game tidak sinkron lagi (frame %d, lihat netplay-desync.log)", f);
+            set_status(t);
+        }
     }
     remote_hash_f[k] = -1;
 }
@@ -479,6 +508,8 @@ uint16_t netplay_frame(int frame, uint16_t local) {
     if (frame == 0) for (int f = 0; f < delay; f++) local_in[f] = remote_in[f] = 0;   /* the first frames: nobody */
     local_in[(frame + delay) % RING] = local;
     send_msg(MSG_INPUT, local, (uint32_t)(frame + delay), 0);
+    if (frame % HASH_EVERY == HASH_EVERY / 2)    /* once a second, between the hashes */
+        send_msg(MSG_PING, 0, (uint32_t)frame, (uint32_t)now_ms());
     int waited = 0;
     static int waiting_shown;
     uint64_t t0 = now_ms();
@@ -486,19 +517,25 @@ uint16_t netplay_frame(int frame, uint16_t local) {
         pump();
         if (remote_upto >= frame || !active) break;
         wait_readable(2);
-        if (closing()) { send_msg(MSG_BYE, 0, 0, 0); drop("Coop: saindo"); break; }
+        if (closing()) { send_msg(MSG_BYE, 0, 0, 0); drop("Coop: keluar"); break; }
         waited = (int)(now_ms() - t0);
-        if (waited > TIMEOUT_MS) { drop("Coop: o amigo parou de responder (jogando sozinho)"); break; }
-        if (waited > 1000 && !waiting_shown) { waiting_shown = 1; set_status("Coop: esperando o amigo..."); }
+        if (waited > TIMEOUT_MS) { drop("Coop: teman berhenti merespons (main sendiri)"); break; }
+        if (waited > 1000 && !waiting_shown) { waiting_shown = 1; set_status("Coop: menunggu teman..."); }
     }
     pump();
     if (waiting_shown && active) {
         waiting_shown = 0;
         char t[96];
-        snprintf(t, sizeof t, "Coop: %s (atraso %d)", role == 1 ? "o amigo voltou" : "conectado ao anfitrião", delay);
+        snprintf(t, sizeof t, "Coop: %s (delay %d frame)", role == 1 ? "teman terhubung lagi" : "terhubung ke host", delay);
         set_status(t);
     }
     if (frame >= HASH_EVERY) check_hash((frame / HASH_EVERY) * HASH_EVERY);
+    if (active && !desynced && ping_ms >= 0 && frame % 120 == 0) {
+        char t[96];
+        snprintf(t, sizeof t, "Coop: %s (delay %d frame, ping %d ms)",
+                 role == 1 ? "teman terhubung" : "terhubung ke host", delay, ping_ms);
+        set_status(t);
+    }
     if (!active) return local;
     if (frame < delay) return 0;
     if (g_p2_enabled) {             /* two farmers: the host plays the game's farmer, the guest farmer 2 */

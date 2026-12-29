@@ -238,6 +238,7 @@ void netplay_join(const char *address);
 void netplay_set_delay(int frames);
 int netplay_role(void);           /* 0 off, 1 host, 2 guest */
 int netplay_active(void);
+int netplay_ping_ms(void);        /* smoothed co-op round-trip ms, -1 = none yet */
 const char *exe_dir_path(void);   /* main.c: the exe's folder, with the slash */
 int netplay_start(int *bank, const char *guest_dir);
 uint16_t netplay_frame(int frame, uint16_t local);
