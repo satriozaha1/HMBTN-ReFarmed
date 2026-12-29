@@ -82,6 +82,7 @@ static uint64_t asked_at;
 static int older;                       /* the state read has not the horse's parts */
 static uint8_t *buf;                    /* a state: read from the file, or made at the hook */
 static int status = SS_NONE, status_slot;
+static int loadstate_testing;   /* --loadstate: the first load, online too (fork) */
 static unsigned serial;
 static int slot;
 static char info[SS_SLOTS][48];
@@ -221,7 +222,8 @@ void savestate_request(int load, int s) {
     status_slot = s;
     if (!init()) { done(SS_ERROR); return; }
     if (g_split) { done(SS_APART); return; }
-    if (load && netplay_active()) { done(SS_ONLINE); return; }
+    /* fork: --loadstate (testing) may load online, when every side loads the same state */
+    if (load && netplay_active() && !loadstate_testing) { done(SS_ONLINE); return; }
     if (load) {
         Head h;
         int st = read_state(s, &h);     /* read now: the game is not touched if it can't be */
@@ -326,6 +328,7 @@ void savestate_point(CPU *c) {
     if (g_cfg.load_state > 0) {         /* --loadstate N: the first time here (the title's frames) */
         int s = g_cfg.load_state - 1;
         g_cfg.load_state = 0;
+        loadstate_testing = 1;
         savestate_request(1, s);
         if (want < 0) fatal("--loadstate: states/slot%d.state can't be loaded here (%d)", s + 1, status);
     }

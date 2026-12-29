@@ -259,9 +259,9 @@ static void peer_gone(int id, const char *why) {
     last_buttons[id] = 0;
     if (conns[id] != INVALID_SOCKET) { close_sock(conns[id]); conns[id] = INVALID_SOCKET; }
     rx_n[id] = 0;
+    p2_leave_player(id);            /* that farmer's things back in the storages */
     if (role == 1) {
         broadcast(id, MSG_BYE, 0, 0, (uint32_t)id);
-        if (id == 1) p2_leave();    /* farmer 2's tools back in the chest */
         if (!any_guest_left()) { active = 0; ping_ms = -1; }
     }
     if (why) set_status(why);

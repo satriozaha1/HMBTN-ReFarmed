@@ -34,6 +34,7 @@
 #include "psx_recomp.h"
 
 int g_p2_enabled;               /* --p2 */
+int g_farmers;                  /* --farmers N: farmers in one area, stage 1 (fork; 0 = 2 with --p2) */
 int g_p2_demo;                  /* --p2demo: farmer 2 walks around by itself (testing) */
 uint16_t g_p2_buttons;          /* farmer 2's pad, set by the frontend each frame */
 
@@ -58,9 +59,14 @@ uint16_t g_p2_buttons;          /* farmer 2's pad, set by the frontend each fram
  * page and palette are just left of it, at 896 and on row 252), the palettes 10 rows down
  * (495-498). */
 #define P2_SLOTS 15
-#define P2_PIXELS_DX 0
 #define P2_PIXELS_DY (-256)
-#define P2_PALETTE_DY 10
+/* fork stage 1: one set of sprite places per extra farmer. Farmer 2's are upstream's (pixels
+ * 960-1023 x 0-159, palettes rows 495-498); farmers 3 and 4 take the columns left of them
+ * (832-895 and 768-831, same rows) and palette rows 499-502 and 503-506. Those areas are not
+ * known to be free in every area the way farmer 2's were logged to be: a wrong guess corrupts
+ * pictures, not game state (VRAM is not in the netplay hash), and must be checked visually. */
+static const int P2_PIXELS_DX[4] = { 0, 0, -128, -192 };
+static const int P2_PALETTE_DY[4] = { 0, 10, 14, 18 };
 #define START_DX 250            /* where farmer 2 appears: beside the player */
 #define GROUND 0x800BDB88u
 #define GROUND_STAND 0xC080u    /* the kinds of ground the player cannot stand on */
@@ -187,10 +193,14 @@ static const struct { uint32_t at, size; } GLOBALS[] = {
 #define STORE_PLACES 64
 #define ITEM_TABLE 0x8006C858u  /* -> 40 bytes an item: flags at +18 (10000000 tool, 20000000 cabinet, 40000000 fridge) */
 
-static uint8_t me[PLAYER_SIZE], saved[PLAYER_SIZE];
-static uint8_t my_globals[GLOBALS_SIZE], saved_globals[GLOBALS_SIZE], my_pad[PAD_SIZE], saved_pad[PAD_SIZE];
-static uint8_t my_log[INPUT_LOG_SIZE], saved_log[INPUT_LOG_SIZE], saved_view[VIEW_SIZE];
-static uint8_t my_anims[ANIMS_SIZE], saved_anims[ANIMS_SIZE];
+/* fork stage 1: farmers 2-4 each keep what farmer 2 kept, in F[1..3]; "cur" is the farmer the
+ * code below is working on, and the old names (me, placed, owner, ...) are that farmer's. The
+ * player's own copies (saved_*) are shared: only one extra farmer is swapped in at a time, and
+ * only one farmer owns a menu or talk at a time (owner_idx). */
+static uint8_t saved[PLAYER_SIZE];
+static uint8_t saved_globals[GLOBALS_SIZE], saved_pad[PAD_SIZE];
+static uint8_t saved_log[INPUT_LOG_SIZE], saved_view[VIEW_SIZE];
+static uint8_t saved_anims[ANIMS_SIZE];
 #define ANIMS_RAM (g_ram + (ANIMS & 0x1FFFFF))
 
 /* copies the globals out to "out", and "in" (if any) in */
@@ -211,7 +221,7 @@ static void swap_at(uint32_t at, uint32_t n, uint8_t *out, const uint8_t *in) {
     }
 }
 
-static int placed, inside, ticks;
+static int inside;
 /* The farmers in different places (machine.c): when farmer 2 goes through a door, the second
  * machine takes the game from there with farmer 2 as its player, and farmer 2 is away from this
  * one (not placed, not drawn, no turn) */
@@ -224,34 +234,74 @@ static uint32_t doors_before;   /* the frame's door state (800A0490) when the fa
 #define DOORS 0x800CD9A0u       /* the player's state routine: doors and the ways to other areas (1: through) */
 #define TRIGGERS (0x8009F78Cu + 16)     /* 50 of 44 bytes: +0 kind, +2 (FFFF: none), box +14 / +18 (x / z from), +20 / +24 (to) */
 #define TRIGGERS_N 50
-static int owner, exchanged;    /* farmer 2 opened the menu that has the game / its turn is the tick's */
-static int thrown_by_p2, flying_before; /* places (bits) farmer 2 threw / flying when its tick began */
+static int exchanged;           /* the owner farmer's struct is in the player's place for the tick */
 static int landing;
-static int asked;               /* farmer 2's turn pressed X (and the player did not) */
-static int p1_led;              /* the player was led when farmer 2's turn began */
-static uint32_t idle_clock;     /* the clock farmer 2's minutes standing still were last counted at */
-static int loaded;              /* the farm's tick was not run for a while: a new area */
-static int32_t seen_x, seen_z;  /* where the player was at the last tick */
-static uint64_t last_tick;
-static uint16_t buttons;
-static uint16_t rested_day;     /* the day farmer 2 last woke up rested */
-static uint16_t area;           /* where farmer 2 was placed */
-static int fainted;
+static int p1_led;              /* the player was led when the farmer's turn began */
 static int trade_who;           /* the farmer whose trade menu is up (1 the player, 2 farmer 2), 0 none */
 static int trade_kind;          /* 0 the tools, 1 the items */
 static int trade_next;          /* the farmer whose items' menu opens next */
 static int trade_places_n;      /* the other farmer's places in the storage */
 static uint8_t trade_store[STORE_PLACES * 6];
-#define LENT_MAX 18             /* what farmer 2 put away for a save: where, from where, what */
-static int lent_n;
-static uint32_t lent_at[LENT_MAX];
-static uint16_t lent_slot[LENT_MAX];
-static uint8_t lent_e[LENT_MAX][6];
+#define LENT_MAX 18             /* what a farmer put away for a save: where, from where, what */
 #define STORAGES 0x80070D42u    /* the fridge, the tool chest and the cabinet, one after the other */
 #define STORAGES_SIZE (3 * STORE_PLACES * 6)
 static uint8_t lent_snap[STORAGES_SIZE];
-static int lent_exchanged;      /* put away while farmer 2 had the game: "me" was the player's */
-static uint32_t lent_hold;      /* the +06C flags of the item held up in the arms, put away too */
+
+struct Farmer {
+    uint8_t f_me[PLAYER_SIZE], f_globals[GLOBALS_SIZE], f_pad[PAD_SIZE], f_log[INPUT_LOG_SIZE];
+    uint8_t f_anims[ANIMS_SIZE];
+    int f_placed, f_ticks, f_owner, f_asked, f_thrown, f_flying, f_loaded, f_fainted, gone;
+    int32_t f_seen_x, f_seen_z;
+    uint64_t f_last_tick, f_idle_clock;
+    uint16_t f_buttons, f_rested_day, f_area;
+    uint32_t f_held, f_count;
+    int f_lent_n, f_lent_exchanged;
+    uint32_t f_lent_at[LENT_MAX], f_lent_hold;
+    uint16_t f_lent_slot[LENT_MAX];
+    uint8_t f_lent_e[LENT_MAX][6];
+    unsigned draws;
+};
+static struct Farmer F[4];
+static int cur = 1;             /* the extra farmer being worked on: 1..3 */
+static int owner_idx;           /* the farmer that owns the menu/talk, 0 = none */
+static int session_farmers;     /* the netplay session's farmer count, kept after it ends */
+#define me (F[cur].f_me)
+#define my_globals (F[cur].f_globals)
+#define my_pad (F[cur].f_pad)
+#define my_log (F[cur].f_log)
+#define my_anims (F[cur].f_anims)
+#define placed (F[cur].f_placed)
+#define ticks (F[cur].f_ticks)
+#define owner (F[cur].f_owner)
+#define asked (F[cur].f_asked)
+#define thrown_by_p2 (F[cur].f_thrown)
+#define flying_before (F[cur].f_flying)
+#define loaded (F[cur].f_loaded)
+#define fainted (F[cur].f_fainted)
+#define seen_x (F[cur].f_seen_x)
+#define seen_z (F[cur].f_seen_z)
+#define last_tick (F[cur].f_last_tick)
+#define idle_clock (F[cur].f_idle_clock)
+#define buttons (F[cur].f_buttons)
+#define rested_day (F[cur].f_rested_day)
+#define area (F[cur].f_area)
+#define held (F[cur].f_held)
+#define count (F[cur].f_count)
+#define lent_n (F[cur].f_lent_n)
+#define lent_at (F[cur].f_lent_at)
+#define lent_slot (F[cur].f_lent_slot)
+#define lent_e (F[cur].f_lent_e)
+#define lent_exchanged (F[cur].f_lent_exchanged)
+#define lent_hold (F[cur].f_lent_hold)
+
+/* how many farmers there are: the netplay session's, else --farmers, else 2 with --p2 */
+int p2_farmer_count(void) {
+    if (netplay_active()) session_farmers = netplay_player_count();
+    if (session_farmers) return session_farmers;
+    if (g_farmers >= 2) return g_farmers > 4 ? 4 : g_farmers;
+    return g_p2_enabled ? 2 : 1;
+}
+static int farmer_active(int i) { return i >= 1 && i < p2_farmer_count() && !F[i].gone; }
 
 static int16_t half(const uint8_t *s, int at) { return (int16_t)(s[at] | s[at + 1] << 8); }
 static void set_half(uint8_t *s, int at, int v) { s[at] = (uint8_t)v; s[at + 1] = (uint8_t)(v >> 8); }
@@ -386,11 +436,15 @@ static void place(CPU *c, uint32_t sp) {
     swap_globals(my_globals, NULL);
     swap_at(MEM_R32(PAD), PAD_SIZE, my_pad, NULL);
     swap_at(MEM_R32(INPUT_LOG), INPUT_LOG_SIZE, my_log, NULL);
-    if (ground(c, sp, x + START_DX, &y, z)) {
-        x += START_DX;
-        memcpy(me + 0x100, &x, 4);
-        memcpy(me + 0x104, &y, 4);
+    {   /* beside the player: farmer 2 right, 3 left, 4 further right */
+        int dx = cur == 1 ? START_DX : cur == 2 ? -START_DX : 2 * START_DX;
+        if (ground(c, sp, x + dx, &y, z)) {
+            x += dx;
+            memcpy(me + 0x100, &x, 4);
+            memcpy(me + 0x104, &y, 4);
+        }
     }
+    if (!placed) LOGI("farmer %d placed at %d,%d (of %d farmers)", cur + 1, x, z, p2_farmer_count());
     placed = 1;
 }
 
@@ -434,9 +488,10 @@ static int registered(CPU *c, uint32_t sp, uint16_t id, int *free_place, uint32_
 /* the register holds what both farmers carry (see REGISTRY) */
 static void keep_registry(CPU *c, uint32_t sp) {
     uint8_t mine[CARRIED_SIZE];
-    uint16_t p1[18], p2[18];
+    uint16_t p1[18], p2[54];
     for (uint32_t i = 0; i < CARRIED_SIZE; i++) mine[i] = (uint8_t)MEM_R8(PLAYER + CARRIED + i);
-    int n1 = carried_ids(mine, p1), n2 = carried_ids(me + CARRIED, p2);
+    int n1 = carried_ids(mine, p1), n2 = 0;
+    for (int f = 1; f < 4; f++) if (farmer_active(f)) n2 += carried_ids(F[f].f_me + CARRIED, p2 + n2);
     for (int who = 0; who < 2; who++)
         for (int k = 0; k < (who ? n2 : n1); k++) {
             uint16_t id = who ? p2[k] : p1[k];
@@ -677,14 +732,13 @@ int p2_trade_kind(CPU *c) {
 
 static uint16_t demo_buttons(void) {    /* a square, 2 seconds a side, then 2 seconds standing */
     static const uint16_t sides[5] = { PAD_RIGHT, PAD_UP, PAD_LEFT, PAD_DOWN, 0 };
-    return sides[(ticks / 60) % 5];
+    return sides[(ticks / 60 + cur - 1) % 5];
 }
 
 /* the game's pad bits are the PlayStation's with the two bytes swapped */
 static uint32_t game_bits(uint16_t b) { return (uint32_t)(uint16_t)(b << 8 | b >> 8); }
 
 /* farmer 2's pad state for buttons b, as the game makes the player's */
-static uint32_t held, count;
 static void make_pad(uint16_t b) {
     uint32_t now = game_bits(b), fresh = now & ~held, repeat = fresh;
     count = now == held ? count + 1 : 0;
@@ -744,17 +798,18 @@ static int on_trigger(void) {
 }
 
 static void turn(CPU *c) {
-    if (!g_p2_enabled || away || inside || exchanged) return;
+    if (!g_p2_enabled || away || inside || exchanged || !farmer_active(cur)) return;
+    if (owner_idx && owner_idx != cur) return;      /* another farmer has the menu/talk */
     uint32_t regs[32], hi = c->hi, lo = c->lo, sp = c->r[29];
     memcpy(regs, c->r, sizeof regs);
     ticks++;
     place(c, sp);
     if (lent_n) p2_take_back();
-    trade_end();
+    if (cur == 1) trade_end();
     uint32_t pad = MEM_R32(PAD), log = MEM_R32(INPUT_LOG);
     {   /* the player's X on farmer 2 */
         uint32_t fresh = MEM_R32(pad);
-        if ((fresh & game_bits(PAD_CROSS)) || trade_next == 1) {
+        if (cur == 1 && ((fresh & game_bits(PAD_CROSS)) || trade_next == 1)) {
             uint8_t p1[PLAYER_SIZE];
             for (uint32_t i = 0; i < PLAYER_SIZE; i++) p1[i] = (uint8_t)MEM_R8(PLAYER + i);
             trade_start(c, sp, 1, p1, me, (fresh & game_bits(PAD_CROSS)) != 0);
@@ -782,14 +837,14 @@ static void turn(CPU *c) {
         uint32_t mine;
         memcpy(&mine, my_pad, 4);
         int pressed = !menu && !led && (mine & game_bits(PAD_CROSS)) && !(MEM_R32(FLAGS) & LED);
-        if (pressed || trade_next == 2) {
+        if (cur == 1 && (pressed || trade_next == 2)) {
             uint8_t p2[PLAYER_SIZE];
             for (uint32_t i = 0; i < PLAYER_SIZE; i++) p2[i] = (uint8_t)MEM_R8(PLAYER + i);
             trade_start(c, sp, 2, p2, saved, pressed);
         }
     }
     int took = (!menu && (MEM_R32(MENU_FLAGS) & MENU_OPEN)) || (!led && (MEM_R32(FLAGS) & LED));
-    if (took) owner = 1;
+    if (took) { owner = 1; owner_idx = cur; }
     /* most things farmer 2's X opens (the tool chest, a sign, a person) are a script the turn only
      * starts: the game runs it later in the frame (800F2400), and it opens the menu there */
     {
@@ -807,7 +862,7 @@ static void turn(CPU *c) {
     thrown_by_p2 |= flying() & ~was_flying;
     /* farmer 2 at a door: would the player's state routine take it through? Asked with
      * everything put back after (machine_hold); through: the machines part (machine.c) */
-    if (!took && g_split && on_farm && on_trigger()) {
+    if (!took && cur == 1 && p2_farmer_count() <= 2 && g_split && on_farm && on_trigger()) {
         machine_hold();
         c->r[4] = PLAYER;
         c->r[29] = sp;
@@ -877,6 +932,7 @@ static void stand_up(CPU *c) {
 }
 
 void p2_tick(CPU *c) {
+    cur = 1;
     /* the player's turn took a door of the farm (the farm's ways out: farmer 2 goes along): farmer
      * 2 stays where it is, in the second machine (machine.c) */
     if (g_split && placed && !away && !exchanged && !owner && !doors_before && MEM_R32(FRAME_STATE))
@@ -893,7 +949,10 @@ void p2_tick(CPU *c) {
         on_farm = !MEM_R32(FRAME_STATE) && (k == 1 || k == 2 || k == 5 || k == 6 || k == 40);
     }
     stand_up(c);
-    turn(c);
+    cur = 1;
+    if (g_p2_enabled && !away)
+        for (int f = 1; f < p2_farmer_count(); f++) { cur = f; turn(c); }
+    cur = 1;
     if (g_view2_run) p2_aim_view();
 }
 
@@ -901,16 +960,20 @@ void p2_tick(CPU *c) {
  * aimed at it as the walk aims it at the player (not while the view is held: 8006C844 bit
  * 00400000): farmer 2, or in farmer 2's menu (farmer 2 in the player's place) the player */
 void p2_aim_view(void) {
-    if (!placed || (MEM_R32(MENU_FLAGS) & 0x00400000u)) return;
-    for (uint32_t k = 0; k < 3; k++)
-        MEM_W16(VIEW + 0x20 + k * 2, (uint32_t)(me[0x100 + k * 4] | me[0x101 + k * 4] << 8));
+    if ((MEM_R32(MENU_FLAGS) & 0x00400000u)) return;
+    int id = netplay_active() ? netplay_player_id() : 1;    /* this side's farmer */
+    if (id < 1) id = 1;
+    if (!F[id].f_placed && !exchanged) return;
+    for (uint32_t k = 0; k < 3; k++) {
+        uint32_t v = exchanged ? MEM_R32(POS + k * 4)
+                               : (uint32_t)(F[id].f_me[0x100 + k * 4] | F[id].f_me[0x101 + k * 4] << 8);
+        MEM_W16(VIEW + 0x20 + k * 2, v);
+    }
 }
 
 /* ... and puts back everything farmer 2 keeps */
-#define STATE(X) X(me) X(my_globals) X(my_pad) X(my_log) X(my_anims) X(placed) X(inside) X(ticks) \
-    X(owner) X(exchanged) X(asked) X(thrown_by_p2) X(flying_before) X(landing) X(loaded) X(seen_x) X(seen_z) X(last_tick) X(buttons) X(rested_day) X(area) X(held) X(count) X(fainted) X(idle_clock) \
-    X(trade_who) X(trade_kind) X(trade_next) X(trade_places_n) X(trade_store) \
-    X(lent_n) X(lent_at) X(lent_slot) X(lent_e) X(lent_snap) X(lent_exchanged) X(lent_hold)
+#define STATE(X) X(F) X(cur) X(owner_idx) X(session_farmers) X(inside) X(exchanged) X(landing) \
+    X(trade_who) X(trade_kind) X(trade_next) X(trade_places_n) X(trade_store) X(lent_snap)
 #define SIZE(v) + sizeof v
 #define SAVE(v) memcpy(o, &v, sizeof v); o += sizeof v;
 #define LOAD(v) memcpy(&v, i, sizeof v); i += sizeof v;
@@ -944,27 +1007,37 @@ void p2_tick_begin(void) {
     doors_before = MEM_R32(FRAME_STATE);
     if (!g_p2_enabled || away) return;
     uint64_t now = frame_count();
-    if (now - last_tick > 8) loaded = 1;
-    last_tick = now;
-    buttons = g_p2_demo ? demo_buttons() : g_p2_buttons;
-    uint32_t f;
-    memcpy(&f, me + 0x6C, 4);
-    if (asked && (MEM_R32(MENU_FLAGS) & MENU_OPEN)) owner = 1;     /* the script farmer 2's X started */
-    /* ... or it leads "the player" (a thing on a shop's shelf: the script marks the struct in the
-     * player's place, the player's, the next frame; the farmer then takes the thing in its hands
-     * and the menu to buy it opens): the lead is farmer 2's */
-    if (asked && !owner && !p1_led && (MEM_R32(FLAGS) & LED) && !(f & LED)) {
-        MEM_W32(FLAGS, MEM_R32(FLAGS) & ~LED);
-        f |= LED;
-        memcpy(me + 0x6C, &f, 4);
-        owner = 1;
+    for (int i = 1; i < p2_farmer_count(); i++) {
+        cur = i;
+        if (!farmer_active(i)) continue;
+        if (now - last_tick > 8) loaded = 1;
+        last_tick = now;
+        /* online each farmer's buttons are its player's; locally farmer 2's are the second pad's
+         * (or the demo's, which walks every farmer) */
+        buttons = netplay_active() ? netplay_player_buttons(i)
+                  : g_p2_demo ? demo_buttons() : i == 1 ? g_p2_buttons : 0;
+        uint32_t f;
+        memcpy(&f, me + 0x6C, 4);
+        if (asked && !owner_idx && (MEM_R32(MENU_FLAGS) & MENU_OPEN)) { owner = 1; owner_idx = i; }
+        /* ... or it leads "the player" (a thing on a shop's shelf: the script marks the struct in
+         * the player's place, the player's, the next frame; the farmer then takes the thing in its
+         * hands and the menu to buy it opens): the lead is that farmer's */
+        if (asked && !owner && !owner_idx && !p1_led && (MEM_R32(FLAGS) & LED) && !(f & LED)) {
+            MEM_W32(FLAGS, MEM_R32(FLAGS) & ~LED);
+            f |= LED;
+            memcpy(me + 0x6C, &f, 4);
+            owner = 1;
+            owner_idx = i;
+        }
+        asked = 0;
+        if (owner && !(MEM_R32(MENU_FLAGS) & MENU_OPEN) && !(f & LED)) { owner = 0; owner_idx = 0; }
+        /* in a farmer's own menu all its buttons but Start and Select reach the game */
+        make_pad(buttons & allowed());
+
+        thrown_by_p2 &= flying();
     }
-    asked = 0;
-    if (owner && !(MEM_R32(MENU_FLAGS) & MENU_OPEN) && !(f & LED)) owner = 0;
-    /* in farmer 2's own menu all its buttons but Start and Select reach the game */
-    make_pad(buttons & allowed());
-    thrown_by_p2 &= flying();
-    if (!owner || !placed) return;
+    cur = owner_idx ? owner_idx : 1;
+    if (!owner_idx || !placed) return;
     exchange();
     exchanged = 1;
     flying_before = flying();
@@ -973,14 +1046,16 @@ void p2_tick_begin(void) {
 /* ... and ends (800C1874) */
 void p2_tick_end(void) {
     if (!exchanged) return;
+    cur = owner_idx ? owner_idx : 1;
     thrown_by_p2 |= flying() & ~flying_before;
     exchange();
     exchanged = 0;
     tiredness();
+    cur = 1;
 }
 
 void p2_draw(CPU *c) {
-    if (!g_p2_enabled || inside || !placed) return;
+    if (!g_p2_enabled || inside) return;
     uint32_t a = c->r[4];
     uint32_t regs[32], hi = c->hi, lo = c->lo;
     memcpy(regs, c->r, sizeof regs);
@@ -990,18 +1065,28 @@ void p2_draw(CPU *c) {
     for (int i = 0; i < P2_SLOTS; i++) {
         uint32_t at = slot + (uint32_t)i * 8;
         for (int k = 0; k < 4; k++) places[i * 4 + k] = (uint16_t)MEM_R16(at + (uint32_t)k * 2);
-        MEM_W16(at + 2, (uint32_t)(places[i * 4 + 1] + P2_PALETTE_DY));
-        MEM_W16(at + 4, (uint32_t)(places[i * 4 + 2] + P2_PIXELS_DX));
-        MEM_W16(at + 6, (uint32_t)(places[i * 4 + 3] + P2_PIXELS_DY));
     }
-    swap_in();
-    MEM_W32(a, MEM_R32(POS));
-    MEM_W32(a + 4, MEM_R32(POS + 4));
-    MEM_W32(a + 8, MEM_R32(POS + 8));
-    inside = 1;
-    call_addr(c, PLAYER_DRAW);
-    inside = 0;
-    swap_out();
+    for (int f = 1; f < p2_farmer_count(); f++) {
+        cur = f;
+        if (!farmer_active(f) || !placed) continue;
+        for (int i = 0; i < P2_SLOTS; i++) {
+            uint32_t at = slot + (uint32_t)i * 8;
+            MEM_W16(at + 2, (uint32_t)(places[i * 4 + 1] + P2_PALETTE_DY[f]));
+            MEM_W16(at + 4, (uint32_t)(places[i * 4 + 2] + P2_PIXELS_DX[f]));
+            MEM_W16(at + 6, (uint32_t)(places[i * 4 + 3] + P2_PIXELS_DY));
+        }
+        swap_in();
+        MEM_W32(a, MEM_R32(POS));
+        MEM_W32(a + 4, MEM_R32(POS + 4));
+        MEM_W32(a + 8, MEM_R32(POS + 8));
+        inside = 1;
+        call_addr(c, PLAYER_DRAW);
+        inside = 0;
+        swap_out();
+        if (!F[f].draws++) LOGI("farmer %d drawn (VRAM dx %d, palette dy %d)", f + 1,
+                                P2_PIXELS_DX[f], P2_PALETTE_DY[f]);
+    }
+    cur = 1;
     for (int i = 0; i < P2_SLOTS * 4; i++) MEM_W16(slot + (uint32_t)i * 2, places[i]);
     MEM_W32(a, x);
     MEM_W32(a + 4, y);
@@ -1016,14 +1101,18 @@ int p2_drawing(void) { return inside; }
 /* the cheats (cheats.c) for farmer 2: never tired, the biggest rucksack, the tools at their most */
 void p2_cheats(int rest, int bag, int tools) {
     if (away) return;
-    if (!placed) return;
-    if (rest) {
-        set_half(me, STAMINA, half(me, STAMINA_MAX));
-        set_half(me, TIRED, 0);
+    for (int f = 1; f < p2_farmer_count(); f++) {
+        cur = f;
+        if (!farmer_active(f) || !placed) continue;
+        if (rest) {
+            set_half(me, STAMINA, half(me, STAMINA_MAX));
+            set_half(me, TIRED, 0);
+        }
+        if (bag) set_half(me, 0x1E, 2);
+        if (tools)
+            for (int k = 0; k < 5; k++) set_half(me, 0x40 + k * 2, 0xFFFF);
     }
-    if (bag) set_half(me, 0x1E, 2);
-    if (tools)
-        for (int k = 0; k < 5; k++) set_half(me, 0x40 + k * 2, 0xFFFF);
+    cur = 1;
 }
 
 /* the X action's target (800C7AC0, after 800C7B70: v1 = its kind - 1, 49 kinds): farmer 2 does not
@@ -1039,7 +1128,7 @@ uint32_t p2_x_target(uint32_t kind) {
 
 /* farmer 2 has the game (its talk or menu): the game's window is farmer 2's, the second view the
  * player's */
-int p2_owner(void) { return g_p2_enabled && placed && owner; }
+int p2_owner(void) { return g_p2_enabled && owner_idx && F[owner_idx].f_placed && F[owner_idx].f_owner; }
 
 /* a scene: a talk, a menu or an event leading the player that no farmer's button started (the
  * kappa, an animal that died, a visit): both windows show it. The player's own (its X on a person,
@@ -1048,18 +1137,18 @@ int p2_owner(void) { return g_p2_enabled && placed && owner; }
 static int scene, busy_was;
 static uint64_t p1_pressed, scene_seen = ~0ull;
 int p2_scene(void) {
-    if (!g_p2_enabled || !placed) return 0;
+    if (!g_p2_enabled || !F[1].f_placed) return 0;
     uint64_t now = frame_count();
     if (scene_seen == now) return scene;
     scene_seen = now;
     if (g_pad_buttons[0] & (PAD_CROSS | PAD_TRIANGLE | PAD_START | PAD_SELECT | PAD_SQUARE)) p1_pressed = now;
     uint32_t f;
-    if (exchanged) memcpy(&f, me + 0x6C, 4);
+    if (exchanged) memcpy(&f, F[owner_idx ? owner_idx : 1].f_me + 0x6C, 4);
     else f = MEM_R32(FLAGS);
     int busy = (MEM_R32(MENU_FLAGS) & MENU_OPEN) || (f & LED);
     if (!busy) scene = 0;
-    else if (!busy_was) scene = !owner && !asked && now - p1_pressed > SCENE_PRESS;
-    if (owner) scene = 0;
+    else if (!busy_was) scene = !owner_idx && now - p1_pressed > SCENE_PRESS;
+    if (owner_idx) scene = 0;
     busy_was = busy;
     return scene;
 }
@@ -1077,9 +1166,10 @@ int p2_sfx_quiet(void) {
  * opened), -1 = none. An X that opened nothing is no menu: the windows swapped for that frame
  * (the picture jumped at each press) */
 int p2_menu(void) {
-    if (!g_p2_enabled || !placed) return -1;
+    if (!g_p2_enabled || !F[1].f_placed) return -1;
     uint32_t open = MEM_R32(MENU_FLAGS) & MENU_OPEN;
-    if (owner || (asked && open)) return 1;
+    if (owner_idx) return 1;
+    for (int f = 1; f < 4; f++) if (F[f].f_asked && open) return 1;
     return open ? 0 : -1;
 }
 
@@ -1087,16 +1177,24 @@ int p2_menu(void) {
  * moved with that farmer's struct in place (1 = done here) */
 int p2_thrown(CPU *c) {
     uint32_t at = c->r[4] - THROWN;
-    if (!g_p2_enabled || !placed || inside || landing || at >= THROWN_PLACES * THROWN_SIZE || at % THROWN_SIZE)
+    if (!g_p2_enabled || inside || landing || at >= THROWN_PLACES * THROWN_SIZE || at % THROWN_SIZE)
         return 0;
     int k = (int)(at / THROWN_SIZE);
-    if ((thrown_by_p2 >> k & 1) == exchanged) return 0;
-    exchange();
-    landing = 1;
-    call_addr(c, THROWN_MOVE);
-    landing = 0;
-    exchange();
-    return 1;
+    for (int f = 1; f < p2_farmer_count(); f++) {
+        int in_place = exchanged && f == owner_idx;
+        if (!farmer_active(f) || !F[f].f_placed) continue;
+        if (((F[f].f_thrown >> k) & 1) == in_place) continue;
+        if (exchanged && !in_place) continue;   /* another farmer has the tick: leave it */
+        cur = f;
+        exchange();
+        landing = 1;
+        call_addr(c, THROWN_MOVE);
+        landing = 0;
+        exchange();
+        cur = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* entry of 800BE4A8, the collision test's part for the player (a0: the query; +0 -> the point x / y
@@ -1113,11 +1211,15 @@ static int bumps(uint32_t q, int16_t floor, int16_t x, int16_t y, int16_t z) {
 }
 
 int p2_bump(CPU *c) {
-    if (!g_p2_enabled || !placed || inside) return 0;
+    if (!g_p2_enabled || inside) return 0;
     uint32_t q = c->r[4];
-    int hit = bumps(q, (int16_t)MEM_R16(PLAYER + 0xFE), (int16_t)MEM_R16(POS), (int16_t)MEM_R16(POS + 4), (int16_t)MEM_R16(POS + 8))
-        || bumps(q, (int16_t)(me[0xFE] | me[0xFF] << 8), (int16_t)(me[0x100] | me[0x101] << 8),
-                 (int16_t)(me[0x104] | me[0x105] << 8), (int16_t)(me[0x108] | me[0x109] << 8));
+    int hit = bumps(q, (int16_t)MEM_R16(PLAYER + 0xFE), (int16_t)MEM_R16(POS), (int16_t)MEM_R16(POS + 4), (int16_t)MEM_R16(POS + 8));
+    for (int f = 1; f < p2_farmer_count() && !hit; f++) {
+        if (!farmer_active(f) || !F[f].f_placed) continue;
+        const uint8_t *m = F[f].f_me;
+        hit = bumps(q, (int16_t)(m[0xFE] | m[0xFF] << 8), (int16_t)(m[0x100] | m[0x101] << 8),
+                    (int16_t)(m[0x104] | m[0x105] << 8), (int16_t)(m[0x108] | m[0x109] << 8));
+    }
     if (hit) {
         MEM_W32(MEM_R32(q + 0x10), MEM_R32(q + 0x18));
         MEM_W32(MEM_R32(q + 8), PLAYER);
@@ -1179,13 +1281,25 @@ static void put_away(int lend) {
 
 /* farmer 2's player left (online, the guest): its things go to the storages and farmer 2 leaves
  * the game. Between ticks: the player's struct is the player's */
-void p2_leave(void) {
-    if (!g_p2_enabled) return;
+void p2_leave_player(int id) {
+    if (!g_p2_enabled || id < 1 || id > 3 || F[id].gone) return;
+    cur = id;
     put_away(0);
     lent_n = 0;
+    placed = owner = 0;
+    F[id].gone = 1;
+    if (owner_idx == id) owner_idx = 0;
+    cur = 1;
+    LOGI("farmer %d left", id + 1);
+}
+
+void p2_leave(void) {
+    if (!g_p2_enabled) return;
+    for (int f = 1; f < 4; f++) p2_leave_player(f);
     g_p2_enabled = 0;
     g_p2_buttons = 0;
-    placed = owner = 0;
+    session_farmers = 0;
+    owner_idx = 0;
 }
 
 /* the save and load screens (the slot question; the title's screens also when they open): the game
@@ -1200,18 +1314,23 @@ static int storages_as_left(void) {
 }
 
 void p2_return_tools(void) {
-    if (lent_n && storages_as_left()) return;      /* asked again in the same screen */
+    for (int f = 1; f < 4; f++) if (F[f].f_lent_n && storages_as_left()) return;
     p2_take_back();
-    put_away(1);
-    lent_exchanged = exchanged;
+    for (int f = 1; f < p2_farmer_count(); f++) {
+        cur = f;
+        if (!farmer_active(f)) continue;
+        put_away(1);
+        lent_exchanged = exchanged && f == owner_idx;
+    }
+    cur = 1;
     for (uint32_t i = 0; i < STORAGES_SIZE; i++) lent_snap[i] = (uint8_t)MEM_R8(STORAGES + i);
 }
 
-void p2_take_back(void) {
+static void take_back_one(void) {
     if (lent_n && !storages_as_left()) lent_n = 0;  /* a diary was loaded */
     /* farmer 2 had the game when they were put away and no longer has (or the other way round):
      * the farmer they came from is the one in the player's place */
-    int in_place = lent_exchanged != exchanged;
+    int in_place = lent_exchanged != (exchanged && cur == owner_idx);
     for (int k = 0; k < lent_n; k++) {
         uint32_t p = lent_at[k], to = PLAYER + lent_slot[k];
         uint8_t *e = me + lent_slot[k];
@@ -1234,12 +1353,19 @@ void p2_take_back(void) {
     lent_n = 0;
 }
 
+void p2_take_back(void) {
+    for (int f = 1; f < 4; f++) { cur = f; take_back_one(); }
+    cur = 1;
+}
+
 /* the stamina under the clock (fixes.c): the second window shows farmer 2's own */
 int p2_stamina(int16_t *now, int16_t *most, int16_t *tired) {
-    if (!g_p2_enabled || !placed || away || exchanged) return 0;
-    *now = half(me, STAMINA);
-    *most = half(me, STAMINA_MAX);
-    *tired = half(me, TIRED);
+    int id = netplay_active() ? netplay_player_id() : 1;
+    if (id < 1) id = 1;
+    if (!g_p2_enabled || !F[id].f_placed || away || exchanged) return 0;
+    *now = half(F[id].f_me, STAMINA);
+    *most = half(F[id].f_me, STAMINA_MAX);
+    *tired = half(F[id].f_me, TIRED);
     return 1;
 }
 
@@ -1257,12 +1383,14 @@ void p2_machine(MachineAdd add) {
 
 /* the machines part (machine.c), in the first: farmer 2 is away (its things are the second's) */
 void p2_away(void) {
+    cur = 1;
     away = 1;
     placed = owner = asked = 0;
 }
 
 /* ... and in the second: farmer 2 becomes its player, with farmer 2's buttons (machine.c) */
 void p2_become_player(void) {
+    cur = 1;
     uint32_t pad = MEM_R32(PAD), log = MEM_R32(INPUT_LOG);
     swap_at(pad, PAD_SIZE, saved_pad, my_pad);
     swap_at(log, INPUT_LOG_SIZE, saved_log, my_log);
@@ -1276,6 +1404,7 @@ void p2_become_player(void) {
  * where it is there, as it is there (its struct, its animations, the globals, pad and input log
  * its turn keeps), in the player's area (the same map): it is not placed again beside the player */
 void p2_come_back(const uint8_t *b, int beside) {
+    cur = 1;
 #define AT(a) (b + ((a) & 0x1FFFFF))
     uint32_t at;
     memcpy(me, AT(PLAYER), PLAYER_SIZE);
@@ -1325,5 +1454,6 @@ int p2_way_out(CPU *c) {
 /* the player (in its place) is at a door that farmer 2 may stay behind (machine.c keeps the farm's
  * frame's start, in case the player goes through): farmer 2 here, free */
 int p2_player_at_door(void) {
-    return g_p2_enabled && placed && !away && !exchanged && !owner && !trade_who && on_farm && on_trigger();
+    return g_p2_enabled && p2_farmer_count() <= 2 && F[1].f_placed && !away && !exchanged &&
+           !owner_idx && !trade_who && on_farm && on_trigger();
 }

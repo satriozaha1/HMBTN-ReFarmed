@@ -147,7 +147,7 @@ int platform_poll_quit(void);     /* handles window events; nonzero when the win
 extern volatile int g_quit;
 
 /* ---- second farmer (p2.c, prototype) ---- */
-extern int g_p2_enabled, g_p2_demo;
+extern int g_p2_enabled, g_p2_demo, g_farmers;   /* --farmers N (fork stage 1) */
 extern uint16_t g_p2_buttons;
 void p2_return_tools(void);     /* the save / load screens: farmer 2's things into the storages */
 void p2_take_back(void);        /* ... and takes them back if no diary was loaded */
@@ -161,6 +161,8 @@ extern int g_jukebox;           /* jukebox.c: the farm's music chosen (0 the gam
 void jukebox_set(int song);     /* ... chosen: plays from the next time the farm is entered */
 void p2_cheats(int rest, int bag, int tools);   /* ... farmer 2's stamina, rucksack and tools */
 void p2_leave(void);            /* farmer 2's player left: its things into the storages, farmer 2 gone */
+void p2_leave_player(int id);   /* fork: one farmer (1..3) left; the others play on */
+int p2_farmer_count(void);      /* fork: farmers in this session (1..4) */
 size_t p2_state_size(void);
 void p2_save_state(void *dst);
 void p2_load_state(const void *src);

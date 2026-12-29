@@ -24,6 +24,7 @@ void log_msg(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 uint32_t machine_hash(uint32_t h) { return h; }
 uint8_t *memcard_data(int slot) { (void)slot; return card; }
 void p2_leave(void) {}
+void p2_leave_player(int id) { (void)id; }
 int platform_poll_quit(void) { return 0; }
 
 int main(int argc, char **argv) {

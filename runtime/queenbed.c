@@ -306,6 +306,12 @@ uint32_t queenbed_sleep_ot(uint32_t ot, uint32_t a) {
  * which every part of its drawing files by; 4 depth = one ordering-table entry). */
 #define PLAYER_OT (-6)             /* as the wife's: same bed; -100 changes little more, the cut over his chest is the cover */
 uint32_t queenbed_player_ot(uint32_t depth) {
+    /* An extra farmer (p2.c) drawn at the house table's east side stops closer than the
+     * player does -- the walk's 41-unit steps land by phase: measured x=462 against the
+     * player's x=484 at z=-525 -- close enough that the tabletop covers its body and it
+     * looks inside the table. File extra farmers a little nearer (12 ordering-table
+     * entries) so they draw in front of the furniture edge they stand against. */
+    if (depth && p2_drawing()) return depth > 48u ? depth - 48u : depth;
     if (depth && queenbed_enabled() && (int16_t)MEM_R16(PLAYER_POS + 2u) == SLEEP_Y &&
         (int16_t)MEM_R16(PLAYER_POS) == PLAYER_X && (int16_t)MEM_R16(PLAYER_POS + 4u) == PLAYER_Z)
         return depth + 4u * (uint32_t)PLAYER_OT;
