@@ -237,6 +237,10 @@ void netplay_host(int port);
 void netplay_join(const char *address);
 void netplay_set_delay(int frames);
 void netplay_set_room(const char *code);   /* fork: shared room code, empty = none */
+void netplay_set_players(int n);           /* fork: host waits for N farmers (2..4) */
+int netplay_player_count(void);            /* fork: farmers in this session */
+int netplay_player_id(void);               /* fork: 0 host, 1..3 guests */
+uint16_t netplay_player_buttons(int id);   /* fork: last frame's buttons per farmer */
 void netplay_send_emote(int id);           /* fork: Shift+1..4 in co-op */
 int netplay_role(void);           /* 0 off, 1 host, 2 guest */
 int netplay_active(void);

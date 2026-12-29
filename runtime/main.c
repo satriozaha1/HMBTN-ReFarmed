@@ -517,6 +517,7 @@ static void usage(void) {
            "  --join ADDRESS[:PORT] online co-op: play on a friend's game\n"
            "  --netdelay N          online co-op: input delay in frames (the host's counts, default 3)\n"
            "  --room CODE           online co-op: room code both sides must share (Shift+1..4 = emote)\n"
+           "  --players N           online co-op host: wait for N farmers in total (2-4, default 2)\n"
            "  --verify-data         check the game data pack against its checksums and exit\n"
            "testing options:\n"
            "  --headless --frames N --unthrottled --shots N --shotstart F --shotdir DIR --input SCRIPT|@FILE\n"
@@ -687,6 +688,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--join")) { netplay_join(nx); i++; }
         else if (!strcmp(a, "--netdelay")) { netplay_set_delay(atoi(nx)); i++; }
         else if (!strcmp(a, "--room")) { netplay_set_room(nx); i++; }
+        else if (!strcmp(a, "--players")) { netplay_set_players(atoi(nx)); i++; }
         else if (!strcmp(a, "--p2")) g_p2_enabled = 1;
         else if (!strcmp(a, "--p2demo")) g_p2_enabled = g_p2_demo = 1;
         else if (!strcmp(a, "--p2view")) { g_view2 = atoi(nx); i++; }
