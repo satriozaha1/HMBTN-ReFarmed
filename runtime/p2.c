@@ -1685,10 +1685,17 @@ int p2_way_out(CPU *c) {
  * one that can start an event, so a stale copy apart cannot double one). In a machine
  * whose player is not farmer 1, or in an extra farmer's turn/menu, an event is answered
  * as the game answers a refused one: start (800F12D0) returns 1, new (800F1AE0) returns
- * 0. Normal NPC talks and shop menus are not these events and stay open to everyone;
+ * 0. Event 302 is the measured exception above the line: on spring day 8 it started in
+ * farmer 2's apart machine at the square entrance and froze there (fest2, frame 34439),
+ * so it is blocked the same way. Normal NPC talks (378 measured) and shop menus are
+ * not these events and stay open to everyone: measured 2026-12-30, farmer 2 apart in
+ * the supermarket with event 4 (the shop intro) BLOCKED at frame 42838 still found Jeff
+ * behind the counter and bought grass seeds for 500G, the shared money going 500 -> 0
+ * on both sides without desync (stage5 tokoB1/B2). Event 4 is therefore NOT exempted:
+ * it is intro dialogue, and the shop works without it;
  * every start is logged with whose machine/turn it was, so that stays measured. */
 static int event_blocked(uint32_t ev) {
-    if (!g_p2_enabled || g_view2_run || (ev & 0xFFFFu) >= 300) return 0;
+    if (!g_p2_enabled || g_view2_run || ((ev & 0xFFFFu) >= 300 && (ev & 0xFFFFu) != 302)) return 0;
     return host_id != 0 || inside || (exchanged && owner_idx);
 }
 int p2_event_start(CPU *c) {
