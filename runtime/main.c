@@ -518,6 +518,9 @@ static void usage(void) {
            "  --netdelay N          online co-op: input delay in frames (the host's counts, default 3)\n"
            "  --room CODE           online co-op: room code both sides must share (Shift+1..4 = emote)\n"
            "  --players N           online co-op host: wait for N farmers in total (2-4, default 2)\n"
+           "  --name NAMA           online co-op: your farmer's name (one word, max 12; Enter = chat)\n"
+           "  --chat TEKS           online co-op: send this chat line once the session runs (testing)\n"
+           "  --emote N             online co-op: send emote N (0-3) once the session runs (testing)\n"
            "  --farmers N           farmers in one area (2-4; online: the host's --players counts)\n"
            "  --verify-data         check the game data pack against its checksums and exit\n"
            "testing options:\n"
@@ -690,6 +693,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--netdelay")) { netplay_set_delay(atoi(nx)); i++; }
         else if (!strcmp(a, "--room")) { netplay_set_room(nx); i++; }
         else if (!strcmp(a, "--players")) { netplay_set_players(atoi(nx)); i++; }
+        else if (!strcmp(a, "--name")) { netplay_set_name(nx); i++; }
+        else if (!strcmp(a, "--chat")) { netplay_set_chat(nx); i++; }
+        else if (!strcmp(a, "--emote")) { netplay_set_emote(atoi(nx)); i++; }
         else if (!strcmp(a, "--p2")) g_p2_enabled = 1;
         else if (!strcmp(a, "--farmers")) { g_p2_enabled = 1; g_farmers = atoi(nx); i++; }
         else if (!strcmp(a, "--p2demo")) g_p2_enabled = g_p2_demo = 1;

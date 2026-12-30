@@ -83,8 +83,10 @@ static int tool_shown(CPU *c) {
     return (int32_t)MEM_R32(c->r[29] + 40) != -1 || (uint8_t)(MEM_R8(PLAYER + 612) - 72) < 100;
 }
 
-/* the rows recoloured last: the game's palette and ours (it loads a palette only when it changes) */
-static struct { int x, y, outfit, tool; uint16_t game[PAL_LEN], ours[PAL_LEN]; } done[4];
+/* the rows recoloured last: the game's palette and ours (it loads a palette only when it changes).
+ * Fork stage 3: farmers 2-4 keep their own rows (495-496, 499-500, 503-504 beside farmer 1's
+ * 485-486), so the cache holds all eight and more, or an evicted row would be recoloured twice. */
+static struct { int x, y, outfit, tool; uint16_t game[PAL_LEN], ours[PAL_LEN]; } done[16];
 
 static void send_row(int x, int y, const uint16_t *pal) {
     gpu_write_gp0(0xA0000000u);
@@ -94,23 +96,31 @@ static void send_row(int x, int y, const uint16_t *pal) {
 }
 
 void outfit_player_built(CPU *c) {
-    int outfit = p2_drawing() ? 0 : (int16_t)MEM_R16(WORN);
+    /* fork stage 3: farmers 2-4 wear their own colours (red, green, purple overalls and hat:
+     * the bluish colours, as an outfit) so they can be told apart; farmer 1 wears what was
+     * bought, as before. Whose body this is: p2_drawing_farmer. */
+    static const int farmer_outfit[4] = { 0, 1, 2, 3 };
+    int farmer = p2_drawing_farmer();
+    int outfit = farmer >= 1 && farmer <= 3 ? farmer_outfit[farmer] : (int16_t)MEM_R16(WORN);
     if (!outfit_valid(outfit)) outfit = 0;
     int tool = tool_shown(c);
     uint32_t places = MEM_R32(c->r[29] + 28);
     if (places < 0x80000000u || places >= 0x80200000u) return;
     int x = (int16_t)MEM_R16(places), y = (int16_t)MEM_R16(places + 2);
     if (x < 0 || x + PAL_LEN > 1024 || y < 0 || y >= 512) return;
-    const uint16_t *row = gpu_vram() + y * 1024 + x;
+    /* the second view's / a member machine's picture is built in the second GPU (route 2) */
+    const uint16_t *row = (g_gpu_route == 2 ? view2_gpu_vram() : gpu_vram()) + y * 1024 + x;
     int slot = -1;
-    for (int i = 0; i < 4; i++) if (done[i].y == y && done[i].x == x) { slot = i; break; }
+    for (int i = 0; i < 16; i++) if (done[i].y == y && done[i].x == x) { slot = i; break; }
     if (slot >= 0 && !memcmp(row, done[slot].ours, sizeof done[slot].ours)) {
         if (done[slot].outfit == outfit && (!outfit || done[slot].tool == tool)) return;    /* ours already */
+        /* the same row, another farmer's colour (farmer 1's row in a member machine, a menu's
+         * owner): recolour the game's palette we kept, not ours again */
     } else {
         if (!outfit) return;                                /* the game's, and the overalls */
         if (slot < 0) {
             static int next;
-            slot = next++ & 3;
+            slot = next++ & 15;
         }
         done[slot].x = x;
         done[slot].y = y;

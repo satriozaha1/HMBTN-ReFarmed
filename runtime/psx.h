@@ -163,6 +163,10 @@ void p2_cheats(int rest, int bag, int tools);   /* ... farmer 2's stamina, rucks
 void p2_leave(void);            /* farmer 2's player left: its things into the storages, farmer 2 gone */
 void p2_leave_player(int id);   /* fork: one farmer (1..3) left; the others play on */
 int p2_farmer_count(void);      /* fork: farmers in this session (1..4) */
+#define P2_CARRIED_SIZE 0x6C    /* fork stage 3: a farmer's carried things (18 entries of 6) */
+void p2_set_pending_carried(int id, const uint8_t *carried);  /* sidecar: applied at first place */
+void p2_carried_snapshot(uint8_t out[3][P2_CARRIED_SIZE]);    /* farmers 2-4, for the sidecar */
+int p2_drawing_farmer(void);    /* fork stage 3: whose body is being drawn (0 = farmer 1) */
 size_t p2_state_size(void);
 void p2_save_state(void *dst);
 void p2_load_state(const void *src);
@@ -247,6 +251,15 @@ void netplay_join(const char *address);
 void netplay_set_delay(int frames);
 void netplay_set_room(const char *code);   /* fork: shared room code, empty = none */
 void netplay_set_players(int n);           /* fork: host waits for N farmers (2..4) */
+void netplay_set_name(const char *name);   /* fork stage 3: --name (sanitised, max 12) */
+void netplay_set_chat(const char *text);   /* fork stage 3: --chat, sent once the session runs */
+void netplay_set_emote(int id);            /* fork stage 3: --emote N, sent once (testing) */
+void netplay_send_chat(const char *text);  /* fork stage 3: a short chat line to everyone */
+void netplay_chat_typing(const char *text);/* fork stage 3: local status while typing (NULL = done) */
+const char *netplay_last_chat(void);       /* fork stage 3: last chat line shown ("Nama: teks") */
+const char *netplay_player_name(int id);   /* fork stage 3: a farmer's name ("PetaniN" default) */
+int netplay_player_ping_ms(int id);        /* fork stage 3: that farmer's ping, -1 = unknown */
+void netplay_sidecar_write(void);          /* fork stage 3: host only: farmers 2-4's things to disk */
 int netplay_player_count(void);            /* fork: farmers in this session */
 int netplay_player_id(void);               /* fork: 0 host, 1..3 guests */
 uint16_t netplay_player_buttons(int id);   /* fork: last frame's buttons per farmer */

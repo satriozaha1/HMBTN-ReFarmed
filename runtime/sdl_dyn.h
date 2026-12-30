@@ -21,7 +21,8 @@
     X(SDL_JoystickGetDeviceInstanceID) X(SDL_SetThreadPriority) X(SDL_GetDisplayUsableBounds) \
     X(SDL_RaiseWindow) X(SDL_SetWindowPosition) X(SDL_GetWindowID) \
     X(SDL_DestroyRenderer) X(SDL_GetWindowWMInfo) X(SDL_Vulkan_GetDrawableSize) \
-    X(SDL_GetCurrentDisplayMode) X(SDL_GetWindowDisplayIndex) X(SDL_RenderSetClipRect) X(SDL_GetWindowSize)
+    X(SDL_GetCurrentDisplayMode) X(SDL_GetWindowDisplayIndex) X(SDL_RenderSetClipRect) X(SDL_GetWindowSize) \
+    X(SDL_StartTextInput) X(SDL_StopTextInput)
 /* loaded when there (not in an older SDL2): checked before each use */
 #define SDL_DYN_OPTIONAL(X) X(SDL_RenderGeometryRaw)
 
@@ -49,6 +50,8 @@ static const char *sdl_dyn_load(void) {
 }
 
 /* route every SDL call in platform_sdl.c through the loaded pointers */
+#define SDL_StartTextInput dyn_SDL_StartTextInput   /* fork stage 3: chat typing */
+#define SDL_StopTextInput dyn_SDL_StopTextInput
 #define SDL_ClearQueuedAudio dyn_SDL_ClearQueuedAudio
 #define SDL_JoystickGetDeviceInstanceID dyn_SDL_JoystickGetDeviceInstanceID
 #define SDL_SetThreadPriority dyn_SDL_SetThreadPriority

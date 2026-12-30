@@ -67,7 +67,6 @@ uint16_t g_p2_buttons;          /* farmer 2's pad, set by the frontend each fram
  * pictures, not game state (VRAM is not in the netplay hash), and must be checked visually. */
 static const int P2_PIXELS_DX[4] = { 0, 0, -128, -192 };
 static const int P2_PALETTE_DY[4] = { 0, 10, 14, 18 };
-#define START_DX 250            /* where farmer 2 appears: beside the player */
 #define GROUND 0x800BDB88u
 #define GROUND_STAND 0xC080u    /* the kinds of ground the player cannot stand on */
 #define BUTTONS (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_SQUARE | PAD_CIRCLE | PAD_CROSS | PAD_R1 | PAD_TRIANGLE | \
@@ -303,6 +302,61 @@ int p2_farmer_count(void) {
     return g_p2_enabled ? 2 : 1;
 }
 static int farmer_active(int i) { return i >= 1 && i < p2_farmer_count() && !F[i].gone; }
+
+/* fork stage 3: farmers 2-4's carried things from the host's sidecar file, handed over in the
+ * handshake (netplay.c) and applied when the farmer is first placed, at the same deterministic
+ * point on every copy. Not in STATE: they are applied before any split, and a savestate taken
+ * later holds the farmers themselves. kept_carried is the last snapshot of each farmer, so a
+ * farmer who left (its things put away, its struct cleared) is not written back as empty. */
+static uint8_t pending_carried[4][CARRIED_SIZE];
+static int pending_valid[4];
+static uint8_t kept_carried[4][CARRIED_SIZE];
+
+void p2_set_pending_carried(int id, const uint8_t *carried) {
+    if (id < 1 || id > 3 || !carried) return;
+    memcpy(pending_carried[id], carried, CARRIED_SIZE);
+    memcpy(kept_carried[id], carried, CARRIED_SIZE);
+    pending_valid[id] = 1;
+}
+
+static int storage_entries(void) {
+    int n = 0;
+    for (uint32_t p = 0; p < 3u * STORE_PLACES; p++)
+        if (MEM_R16(STORAGES + p * 6)) n++;
+    return n;
+}
+
+/* the sidecar's things into "carried" (farmer cur, first placed): a thing that is also in the
+ * storages (put there when the diary was saved, or still there because the last session never
+ * saved) is taken out of the storages, so it is not there twice */
+static void apply_pending(uint8_t *carried) {
+    if (!pending_valid[cur]) return;
+    pending_valid[cur] = 0;
+    memcpy(carried, pending_carried[cur], CARRIED_SIZE);
+    int before = storage_entries(), nheld = 0, removed = 0;
+    char ids[160] = "";
+    for (int k = 0; k < CARRIED_SIZE / 6; k++) {
+        const uint8_t *e = carried + k * 6;
+        uint16_t id = (uint16_t)(e[0] | e[1] << 8);
+        if (!id) continue;
+        nheld++;
+        char t[16];
+        snprintf(t, sizeof t, "%s%u", nheld > 1 ? "," : "", id);
+        strncat(ids, t, sizeof ids - strlen(ids) - 1);
+        for (uint32_t p = 0; p < 3u * STORE_PLACES; p++) {
+            uint32_t at = STORAGES + p * 6;
+            int same = 1;
+            for (int i = 0; i < 6; i++) if ((uint8_t)MEM_R8(at + (uint32_t)i) != e[i]) same = 0;
+            if (same) {
+                for (int i = 0; i < 6; i++) MEM_W8(at + (uint32_t)i, 0);
+                removed++;
+                break;
+            }
+        }
+    }
+    LOGI("farmer %d sidecar: %d carried (ids %s), %d taken out of the storages (entries %d -> %d)",
+         cur + 1, nheld, nheld ? ids : "-", removed, before, storage_entries());
+}
 static int farmer_away(int i) { return (F[i].gone & 2) != 0; }
 static void set_away(int i, int on) { F[i].gone = on ? F[i].gone | 2 : F[i].gone & ~2; }
 /* the farmer who is this machine's player (machine.c) */
@@ -383,6 +437,124 @@ static int ground(CPU *c, uint32_t sp, int32_t x, int32_t *y, int32_t z) {
     return 1;
 }
 
+/* Fork stage 3, anti-stack: farmers had no collision with each other, so farmers who spawned,
+ * joined or met again at the same point stood exactly on top of each other (a doubled hat).
+ * Two deterministic fixes, functions of the shared state only (same on every lockstep copy):
+ * place() tries a ring of offsets around the player, in an order rotated by farmer number,
+ * for ground that is standable, not in a door trigger, and clear of the other farmers; and
+ * separate() gently pushes an extra farmer out of another farmer's space after its turn. */
+#define SEP_DIST 210            /* world units: closer than this, farmers overlap on screen */
+static int pos_in_trigger(int32_t x, int32_t z) {
+    for (uint32_t i = 0; i < TRIGGERS_N; i++) {
+        uint32_t e = TRIGGERS + i * 44;
+        if (MEM_R16(e + 2) == 0xFFFF || (MEM_R16(e) & (0x100 | 0x80))) continue;
+        if ((int16_t)MEM_R16(e + 14) < x && x < (int16_t)MEM_R16(e + 20) &&
+            (int16_t)MEM_R16(e + 18) < z && z < (int16_t)MEM_R16(e + 24)) return 1;
+    }
+    return 0;
+}
+
+/* farmer id's position here: 0 = the player in RAM (farmer 1, or a farmer apart who is its
+ * machine's player), else an extra farmer placed in this machine. 0 = not here. */
+static int farmer_pos(int id, int32_t *x, int32_t *z) {
+    if (id == 0) {
+        *x = (int32_t)MEM_R32(POS);
+        *z = (int32_t)MEM_R32(POS + 8);
+        return 1;
+    }
+    if (id < 1 || id > 3 || F[id].gone || !F[id].f_placed) return 0;
+    memcpy(x, F[id].f_me + 0x100, 4);
+    memcpy(z, F[id].f_me + 0x108, 4);
+    return 1;
+}
+
+static int clear_of_farmers(int32_t x, int32_t z, int dist) {
+    for (int id = 0; id < 4; id++) {
+        int32_t fx, fz;
+        if (id == cur || !farmer_pos(id, &fx, &fz)) continue;
+        int64_t dx = x - fx, dz = z - fz;
+        if (dx * dx + dz * dz < (int64_t)dist * dist) return 0;
+    }
+    return 1;
+}
+
+/* a standable place beside the player for farmer cur, clear of everyone: 1 = found */
+static int place_beside(CPU *c, uint32_t sp, int32_t px, int32_t py, int32_t pz,
+                        int32_t *ox, int32_t *oy, int32_t *oz) {
+    static const int16_t off[][2] = {
+        { 340, 0 }, { -340, 0 }, { 0, 340 }, { 0, -340 },
+        { 260, 260 }, { -260, 260 }, { 260, -260 }, { -260, -260 },
+        { 520, 0 }, { -520, 0 }, { 0, 520 }, { 0, -520 },
+        { 340, 340 }, { -340, -340 }, { 340, -340 }, { -340, 340 },
+    };
+    int n = (int)(sizeof off / sizeof *off);
+    /* the old single offset first (farmer 2 right, 3 left, 4 further right): re-placing after
+     * a split or a load must land where it always did when that place is free, or scripted
+     * navigation and door triggers change under the farmers */
+    static const int16_t first[4][2] = { { 0, 0 }, { 250, 0 }, { -250, 0 }, { 500, 0 } };
+    for (int pass = 0; pass < 2; pass++)        /* clear of everyone, then merely standable */
+        for (int k = -1; k < n; k++) {
+            const int16_t *o = k < 0 ? first[cur] : off[(k + (cur - 1) * 4) % n];
+            int32_t x = px + o[0], y = py, z = pz + o[1];
+            if (pos_in_trigger(x, z)) continue;
+            if (!pass && !clear_of_farmers(x, z, SEP_DIST)) continue;
+            if (!ground(c, sp, x, &y, z)) continue;
+            *ox = x; *oy = y; *oz = z;
+            return 1;
+        }
+    return 0;
+}
+
+/* after farmer cur's turn: if it stands in another farmer's space (met again at a door, walked
+ * into them), step out of it, at most 48 units a frame, onto standable ground outside door
+ * triggers. Exactly stacked: the direction is fixed by the pair of farmer numbers. */
+static void separate(CPU *c, uint32_t sp) {
+    if (!placed || owner || exchanged) return;
+    uint32_t flags;
+    memcpy(&flags, me + 0x6C, 4);
+    if (flags & (0x50 | LED)) return;           /* in an action, or led by an event */
+    int32_t x, z;
+    memcpy(&x, me + 0x100, 4);
+    memcpy(&z, me + 0x108, 4);
+    if (pos_in_trigger(x, z)) return;           /* at a door: parting/meeting decides, not this */
+    for (int id = 0; id < cur; id++) {   /* only the higher-numbered farmer yields: a farmer
+                                          * between two others otherwise oscillates for ever */
+        int32_t fx, fz;
+        if (!farmer_pos(id, &fx, &fz)) continue;
+        int64_t dx = x - fx, dz = z - fz;
+        int64_t d2 = dx * dx + dz * dz;
+        /* a walking farmer passes through: the bubble must not block its path to a door
+         * (measured: farmer 3 could no longer walk out of the house). Only a farmer standing
+         * in another's space is pushed out, or one stacked almost exactly on them. */
+        int walking = (buttons & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT)) != 0;
+        if (d2 >= (int64_t)SEP_DIST * SEP_DIST || (walking && d2 >= 80 * 80)) continue;
+        static const int8_t dirs[8][2] = {
+            { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 },
+        };
+        int64_t d = 0;
+        while ((d + 1) * (d + 1) <= d2) d++;
+        int64_t step = SEP_DIST - d;
+        if (step > 48) step = 48;
+        int32_t nx, nz;
+        if (d > 0) {
+            nx = x + (int32_t)(dx * step / d);
+            nz = z + (int32_t)(dz * step / d);
+        } else {
+            const int8_t *dir = dirs[(cur * 2 + id) & 7];
+            nx = x + dir[0] * (int32_t)step;
+            nz = z + dir[1] * (int32_t)step;
+        }
+        int32_t y;
+        memcpy(&y, me + 0x104, 4);
+        if (pos_in_trigger(nx, nz) || !ground(c, sp, nx, &y, nz)) continue;
+        memcpy(me + 0x100, &nx, 4);
+        memcpy(me + 0x104, &y, 4);
+        memcpy(me + 0x108, &nz, 4);
+        x = nx;
+        z = nz;
+    }
+}
+
 /* a new day (the player slept, or saved and went on to the next; the player wakes up at 6): farmer
  * 2 wakes up rested, all its stamina back and no tiredness, however the player slept */
 static void rest(void) {
@@ -401,6 +573,11 @@ static void rest(void) {
  * is no longer brought back when far from the player */
 static void place(CPU *c, uint32_t sp) {
     int32_t x = (int32_t)MEM_R32(POS), y = (int32_t)MEM_R32(POS + 4), z = (int32_t)MEM_R32(POS + 8);
+    /* fork stage 3: a farmer already placed when the session starts (a savestate) takes its
+     * sidecar things on its first turn, at the same point on every copy. Not in the second
+     * view's run of the frame: that run's RAM is thrown away, and it would eat the pending
+     * things before the real run could apply them (desync at frame 30060, measured). */
+    if (placed && pending_valid[cur] && !g_view2_run) apply_pending(me + CARRIED);
     rest();
     /* the area's number does not always change (on some mornings the house and the farm had the
      * same: farmer 2 stayed in the house when the player first went out); a load moves the player
@@ -416,6 +593,7 @@ static void place(CPU *c, uint32_t sp) {
      * keeps what it carries */
     uint8_t carried[CARRIED_SIZE] = { 0 };
     if (placed) memcpy(carried, me + CARRIED, CARRIED_SIZE);
+    else if (!g_view2_run) apply_pending(carried);   /* fork stage 3: sidecar, first placed */
     /* farmer 2 keeps its stamina too (see rest) */
     int16_t stamina = half(me, STAMINA), most = half(me, STAMINA_MAX), tired = half(me, TIRED);
     int marks = half(me, STATE_MARKS) & TIRED_MARKS;
@@ -445,12 +623,14 @@ static void place(CPU *c, uint32_t sp) {
     swap_globals(my_globals, NULL);
     swap_at(MEM_R32(PAD), PAD_SIZE, my_pad, NULL);
     swap_at(MEM_R32(INPUT_LOG), INPUT_LOG_SIZE, my_log, NULL);
-    {   /* beside the player: farmer 2 right, 3 left, 4 further right */
-        int dx = cur == 1 ? START_DX : cur == 2 ? -START_DX : 2 * START_DX;
-        if (ground(c, sp, x + dx, &y, z)) {
-            x += dx;
+    {   /* beside the player, clear of the other farmers (stage 3 anti-stack: the old single
+         * offset fell back to the player's exact position when its ground was blocked) */
+        int32_t ox, oy, oz;
+        if (place_beside(c, sp, x, y, z, &ox, &oy, &oz)) {
+            x = ox; y = oy; z = oz;
             memcpy(me + 0x100, &x, 4);
             memcpy(me + 0x104, &y, 4);
+            memcpy(me + 0x108, &z, 4);
         }
     }
     if (!placed) LOGI("farmer %d placed at %d,%d (of %d farmers)", cur + 1, x, z, p2_farmer_count());
@@ -895,6 +1075,7 @@ static void turn(CPU *c) {
     } else {
         swap_out();
         tiredness();
+        separate(c, sp);            /* stage 3 anti-stack: out of another farmer's space */
         swap_globals(my_globals, saved_globals);
         swap_at(log, INPUT_LOG_SIZE, my_log, saved_log);
         swap_at(pad, PAD_SIZE, my_pad, saved_pad);
@@ -1106,6 +1287,38 @@ void p2_draw(CPU *c) {
 }
 
 int p2_drawing(void) { return inside; }
+
+/* fork stage 3: whose body the sprite builder is building (outfit.c colours farmers 2-4):
+ * an extra farmer in p2_draw, the menu's owner in the player's place, a farmer apart who is
+ * its machine's player, else farmer 1 */
+int p2_drawing_farmer(void) {
+    if (!g_p2_enabled) return 0;
+    if (inside) return cur;
+    if (exchanged && owner_idx) return owner_idx;
+    return host_id;
+}
+
+/* fork stage 3: farmers 2-4's carried things for the host's sidecar (netplay.c). A farmer
+ * whose things are lent to the storages (a save screen) is read from the lent copies; one who
+ * left or is away in another machine keeps its last snapshot (away: as it was when it parted,
+ * a known limit). */
+void p2_carried_snapshot(uint8_t out[3][P2_CARRIED_SIZE]) {
+    for (int f = 1; f < 4; f++) {
+        if (f == host_id || (exchanged && f == owner_idx)) {
+            /* that farmer is in the player's place in this machine: read it from RAM */
+            for (int i = 0; i < CARRIED_SIZE; i++)
+                kept_carried[f][i] = (uint8_t)MEM_R8(PLAYER + CARRIED + (uint32_t)i);
+        } else if (F[f].f_placed && !(F[f].gone & 3)) {
+            memcpy(kept_carried[f], F[f].f_me + CARRIED, CARRIED_SIZE);
+            if (F[f].f_lent_n) {   /* what is lent sits in the storages; the rest stayed carried */
+                for (int k = 0; k < F[f].f_lent_n; k++)
+                    if (F[f].f_lent_slot[k] >= CARRIED && F[f].f_lent_slot[k] < CARRIED + CARRIED_SIZE)
+                        memcpy(kept_carried[f] + (F[f].f_lent_slot[k] - CARRIED), F[f].f_lent_e[k], 6);
+            }
+        }
+        memcpy(out[f - 1], kept_carried[f], CARRIED_SIZE);
+    }
+}
 
 /* the cheats (cheats.c) for farmer 2: never tired, the biggest rucksack, the tools at their most */
 void p2_cheats(int rest, int bag, int tools) {
@@ -1332,6 +1545,7 @@ void p2_return_tools(void) {
     }
     cur = 1;
     for (uint32_t i = 0; i < STORAGES_SIZE; i++) lent_snap[i] = (uint8_t)MEM_R8(STORAGES + i);
+    netplay_sidecar_write();   /* fork stage 3: the host keeps farmers 2-4's things beside the card */
 }
 
 static void take_back_one(void) {

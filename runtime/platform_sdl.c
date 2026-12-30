@@ -1527,9 +1527,14 @@ static void dump_ram(uint64_t frame) {
  * present the queue depth is used as the clock instead, so audio never drifts. */
 static int fast_forward;
 
+/* fork stage 3: chat typing in co-op (Enter opens, Enter sends, Esc cancels); the pad is
+ * quiet while typing, and the line so far shows in the co-op status (the window title) */
+static int chat_typing;
+static char chat_text[61];
+
 /* the window title shows the memory card in slot 1 (F1-F4) and the co-op version */
 static void update_title(void) {
-    char t[240];
+    char t[512];
     const char *net = netplay_status(NULL);
     if (net) snprintf(t, sizeof t, "Harvest Moon: Back to Nature  [Memory card %d]  [build %08x]  -  %s", memcard_bank(), netplay_build_id(), net);
     else snprintf(t, sizeof t, "Harvest Moon: Back to Nature  [Memory card %d]  [build %08x]", memcard_bank(), netplay_build_id());
@@ -1776,7 +1781,40 @@ void platform_frame(void) {
                         pads[i] = NULL;
                     }
                 break;
+            case SDL_TEXTINPUT:
+                if (chat_typing) {
+                    size_t n = strlen(chat_text);
+                    for (const char *c = ev.text.text; *c && n < 60; c++)
+                        if (*c >= 32 && *c < 127) chat_text[n++] = *c;
+                    chat_text[n] = 0;
+                    netplay_chat_typing(chat_text);
+                    update_title();
+                }
+                break;
             case SDL_KEYDOWN:
+                if (chat_typing) {          /* fork stage 3: Enter sends, Esc cancels */
+                    if (ev.key.keysym.scancode == SDL_SCANCODE_RETURN ||
+                        ev.key.keysym.scancode == SDL_SCANCODE_KP_ENTER) {
+                        chat_typing = 0;
+                        SDL_StopTextInput();
+                        if (chat_text[0]) netplay_send_chat(chat_text);
+                        else netplay_chat_typing(NULL);
+                        chat_text[0] = 0;
+                        update_title();
+                    } else if (ev.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+                        chat_typing = 0;
+                        chat_text[0] = 0;
+                        SDL_StopTextInput();
+                        netplay_chat_typing(NULL);
+                        update_title();
+                    } else if (ev.key.keysym.scancode == SDL_SCANCODE_BACKSPACE) {
+                        size_t n = strlen(chat_text);
+                        if (n) chat_text[n - 1] = 0;
+                        netplay_chat_typing(chat_text);
+                        update_title();
+                    }
+                    break;
+                }
                 if (ev.key.repeat) break;
                 if (ev.key.keysym.scancode == SDL_SCANCODE_F11 ||
                     (ev.key.keysym.scancode == SDL_SCANCODE_RETURN && (ev.key.keysym.mod & KMOD_ALT))) {
@@ -1806,6 +1844,13 @@ void platform_frame(void) {
                     savestate_request(0, savestate_slot());     /* save state (savestate.c; slots in F7) */
                 } else if (ev.key.keysym.scancode == SDL_SCANCODE_F10) {
                     savestate_request(1, savestate_slot());
+                } else if (netplay_active() && ev.key.keysym.scancode == SDL_SCANCODE_RETURN &&
+                           !(ev.key.keysym.mod & KMOD_ALT)) {
+                    chat_typing = 1;        /* fork stage 3: Enter = chat */
+                    chat_text[0] = 0;
+                    SDL_StartTextInput();
+                    netplay_chat_typing(chat_text);
+                    update_title();
                 } else if (netplay_active() && (ev.key.keysym.mod & KMOD_SHIFT) &&
                            ev.key.keysym.scancode >= SDL_SCANCODE_1 && ev.key.keysym.scancode <= SDL_SCANCODE_4) {
                     netplay_send_emote(ev.key.keysym.scancode - SDL_SCANCODE_1);   /* fork: Shift+1..4 */
@@ -1832,6 +1877,7 @@ void platform_frame(void) {
         static uint16_t mine;           /* Ctrl / Alt held: keeps the buttons as they were */
         if (netplay_role() == 2) b |= p2_pad;   /* online guest: the numeric keypad and a 2nd controller are its too */
         if (!(SDL_GetModState() & shortcut_mods)) mine = b | script_buttons((int)frame);
+        if (chat_typing) mine = 0;   /* fork stage 3: typing is not pad input */
         cheat_events((int)frame);
         jukebox_events((int)frame);
         g_p2_buttons = p2_pad | script_pad((int)frame, 1);   /* co-op with two farmers: the guest's buttons instead */

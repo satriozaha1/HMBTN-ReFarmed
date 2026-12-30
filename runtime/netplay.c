@@ -18,11 +18,16 @@
  *
  * Fork satriozaha1: NET_VERSION 5 added MSG_PING/MSG_PONG (round-trip shown in the status)
  * and a desync log (netplay-desync.log); 6 added a room code (--room CODE) and MSG_EMOTE
- * (Shift+1..4); 7 generalises to four players (--players N on the host, default 2).
+ * (Shift+1..4); 7 generalises to four players (--players N on the host, default 2);
+ * 8 (stage 3) adds identity and persistence: --name per farmer (the host broadcasts the
+ * roster before START), MSG_CHAT (short text lines, Enter to type, --chat to test),
+ * per-farmer ping (the host broadcasts its ping table, MSG_PINGTABLE), and the host's
+ * sidecar file netplay-farmers.dat beside its memory cards, holding farmers 2-4's carried
+ * things between sessions: the host loads it and sends it in the handshake so every copy
+ * applies it identically (p2.c), and only the host writes it.
  * Status messages are in Indonesian. The room code is a shared secret against strangers
- * joining first, not encryption: traffic stays plaintext, so a private network
- * (Radmin/ZeroTier) is still advised. Farmers 3-4 are not drawn by the game yet: this is
- * the protocol stage, g_p2_buttons still carries player 1 for the existing second farmer. */
+ * joining first, not encryption: traffic stays plaintext, names and chat included, so a
+ * private network (Radmin/ZeroTier) is still advised. */
 #include "psx.h"
 #ifdef _WIN32
 #include <winsock2.h>
@@ -45,7 +50,7 @@ typedef int sock_t;
 #define close_sock close
 #endif
 
-#define NET_VERSION 7   /* fork: 5 = PING/PONG, 6 = room+EMOTE, 7 = up to 4 players (upstream 4) */
+#define NET_VERSION 8   /* fork: 5 = PING/PONG, 6 = room+EMOTE, 7 = 4 players, 8 = name+chat+sidecar (upstream 4) */
 #define MAX_PLAYERS 4
 #define RING 256                /* frames of input kept (more than any delay) */
 #define HASH_EVERY 60
@@ -53,7 +58,8 @@ typedef int sock_t;
 #define TIMEOUT_MS 15000
 #define CARDS_TIMEOUT_MS 300000  /* the host waits this long for a guest to get its cards */
 
-enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3, MSG_PING = 4, MSG_PONG = 5, MSG_EMOTE = 6 };
+enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_BYE = 3, MSG_PING = 4, MSG_PONG = 5, MSG_EMOTE = 6,
+       MSG_CHAT = 7, MSG_PINGTABLE = 8 };
 
 static sock_t conns[MAX_PLAYERS];   /* host: conns[guest id]; guest: conns[0] is the host link */
 static int role;                /* 0 off, 1 host, 2 guest */
@@ -73,11 +79,22 @@ static uint32_t local_hash[HASH_SLOTS];
 static int local_hash_f[HASH_SLOTS];
 static uint32_t remote_hash[MAX_PLAYERS][HASH_SLOTS];
 static int remote_hash_f[MAX_PLAYERS][HASH_SLOTS];
-static char status[96];
+static char status[256];        /* stage 3: roster + per-farmer ping, or a chat line */
 static int status_dirty;
 static int desynced;
 static int desync_logged;       /* mismatches written to netplay-desync.log (capped) */
-static int ping_ms = -1;        /* smoothed round-trip time, -1 = not measured yet */
+static int ping_ms = -1;        /* smoothed round-trip time of this side's link, -1 = none yet */
+static int ping_peer[MAX_PLAYERS] = { -1, -1, -1, -1 };  /* stage 3: per farmer, -1 = unknown */
+static char my_name[16];        /* --name, sanitised; empty = "PetaniN" once the id is known */
+static char names[MAX_PLAYERS][16];
+static char pending_chat[64];   /* --chat: sent once, shortly after the session starts */
+static int pending_emote = -1;  /* --emote N: likewise (testing) */
+static int session_frames;      /* netplay_frame calls this session (frame may start at 30001) */
+static uint32_t chat_msg_id;
+static char chat_buf[MAX_PLAYERS][64];
+static int chat_next[MAX_PLAYERS], chat_total[MAX_PLAYERS];
+static uint32_t chat_id[MAX_PLAYERS];
+static char last_chat[128];     /* "Nama: teks", for the test and the status */
 static uint8_t rx[MAX_PLAYERS][64];
 static int rx_n[MAX_PLAYERS];
 
@@ -85,6 +102,38 @@ static void set_status(const char *s) {
     snprintf(status, sizeof status, "%s", s);
     status_dirty = 1;
     LOGI("netplay: %s", s);
+}
+
+const char *netplay_player_name(int id) {
+    static char def[MAX_PLAYERS][16];
+    if (id < 0 || id >= MAX_PLAYERS) return "?";
+    if (names[id][0]) return names[id];
+    snprintf(def[id], sizeof def[id], "Petani%d", (id & 3) + 1);
+    return def[id];
+}
+
+int netplay_player_ping_ms(int id) {
+    if (!active || id < 0 || id >= MAX_PLAYERS) return -1;
+    if (id == player_id) return role == 1 ? 0 : ping_peer[0];
+    return ping_peer[id];
+}
+
+const char *netplay_last_chat(void) { return last_chat; }
+
+/* "Coop: 1 Budi 0ms | 2 Sari 3ms (kamu Budi, delay 3 frame)" */
+static void roster_status(void) {
+    char t[256];
+    int n = snprintf(t, sizeof t, "Coop:");
+    for (int i = 0; i < player_count && n < (int)sizeof t - 40; i++) {
+        int p = netplay_player_ping_ms(i);
+        n += snprintf(t + n, sizeof t - (size_t)n, "%s %d %s %s", i ? " |" : "", i + 1,
+                      netplay_player_name(i), player_gone[i] ? "keluar" : p >= 0 ? "" : "?ms");
+        if (!player_gone[i] && p >= 0)
+            n += snprintf(t + n, sizeof t - (size_t)n, "%dms", p);
+    }
+    snprintf(t + n, sizeof t - (size_t)n, " (kamu %s, delay %d frame)",
+             netplay_player_name(player_id), delay);
+    set_status(t);
 }
 
 const char *netplay_status(int *changed) {
@@ -124,6 +173,20 @@ void netplay_set_room(const char *code) {
     snprintf(room_code, sizeof room_code, "%s", code ? code : "");
     for (char *c = room_code; *c; c++) if (*c == ' ' || *c == '\n') *c = '_';
 }
+/* --name NAMA: one token, letters/digits/-/_ only, at most 12 (it travels in the handshake
+ * line and is shown in the window title) */
+void netplay_set_name(const char *name) {
+    int n = 0;
+    my_name[0] = 0;
+    if (!name) return;
+    for (const char *c = name; *c && n < 12; c++)
+        if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+            (*c >= '0' && *c <= '9') || *c == '-' || *c == '_')
+            my_name[n++] = *c;
+    my_name[n] = 0;
+}
+void netplay_set_chat(const char *text) { snprintf(pending_chat, sizeof pending_chat, "%s", text ? text : ""); }
+void netplay_set_emote(int id) { pending_emote = id & 3; }
 static const char *emote_text(int id) {
     static const char *t[] = { "Halo!", "Kerja bagus!", "Tolong!", "Istirahat dulu yuk" };
     return t[id & 3];
@@ -228,6 +291,7 @@ static uint32_t get32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (u
 
 static void peer_gone(int id, const char *why);
 static void drop_all(const char *why);
+void netplay_sidecar_write(void);   /* stage 3, below */
 
 static void send_msg_to(int conn, int type, uint16_t buttons, uint32_t frame, uint32_t value) {
     if (conns[conn] == INVALID_SOCKET) return;
@@ -255,7 +319,9 @@ static int any_guest_left(void) {
 /* a guest left or dropped: its input reads 0 from now on, the rest play on */
 static void peer_gone(int id, const char *why) {
     if (id <= 0 || id >= MAX_PLAYERS || player_gone[id]) return;
+    netplay_sidecar_write();        /* stage 3: its things, before they go to the storages */
     player_gone[id] = 1;
+    ping_peer[id] = -1;
     last_buttons[id] = 0;
     if (conns[id] != INVALID_SOCKET) { close_sock(conns[id]); conns[id] = INVALID_SOCKET; }
     rx_n[id] = 0;
@@ -269,11 +335,13 @@ static void peer_gone(int id, const char *why) {
 
 /* the whole session ends here: guest lost the host, or the host is shutting down */
 static void drop_all(const char *why) {
+    netplay_sidecar_write();        /* stage 3: host only, before the farmers leave */
     for (int i = 0; i < MAX_PLAYERS; i++)
         if (conns[i] != INVALID_SOCKET) { close_sock(conns[i]); conns[i] = INVALID_SOCKET; }
     if (active && role == 1) p2_leave();
     active = 0;
     ping_ms = -1;
+    for (int i = 0; i < MAX_PLAYERS; i++) ping_peer[i] = -1;
     if (why) set_status(why);
 }
 
@@ -292,9 +360,41 @@ unsigned netplay_build_id(void) { return HMBTN_BUILD_ID; }
 void netplay_send_emote(int id) {
     if (!active) return;
     broadcast(-1, MSG_EMOTE, 0, 0, (uint32_t)(id & 3) | (uint32_t)player_id << 8);
-    char t[96];
-    snprintf(t, sizeof t, "Coop: kamu (petani %d): %s", player_id + 1, emote_text(id));
+    char t[128];
+    snprintf(t, sizeof t, "Coop: %s: %s", netplay_player_name(player_id), emote_text(id));
     set_status(t);
+}
+
+/* A chat line, at most 60 printable characters, in 12-byte messages of 4 characters each:
+ * buttons = sender | chunk << 2 | chunks << 6, frame = message id, value = the 4 characters.
+ * The host relays a guest's chunks with the sender forced to that guest's connection. */
+void netplay_send_chat(const char *text) {
+    if (!active || !text) return;
+    char clean[61];
+    int n = 0;
+    for (const char *c = text; *c && n < 60; c++)
+        if (*c >= 32 && *c < 127) clean[n++] = *c;
+    while (n && clean[n - 1] == ' ') n--;
+    clean[n] = 0;
+    if (!n) return;
+    int chunks = (n + 3) / 4;
+    uint32_t id = ++chat_msg_id;
+    for (int k = 0; k < chunks; k++) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4 && k * 4 + i < n; i++) v |= (uint32_t)(uint8_t)clean[k * 4 + i] << (i * 8);
+        broadcast(-1, MSG_CHAT, (uint16_t)(player_id | k << 2 | chunks << 6), id, v);
+    }
+    snprintf(last_chat, sizeof last_chat, "%s: %s", netplay_player_name(player_id), clean);
+    char t[160];
+    snprintf(t, sizeof t, "Chat %s", last_chat);
+    set_status(t);
+}
+
+/* while typing (platform_sdl.c): the status shows the line so far, without logging each key */
+void netplay_chat_typing(const char *text) {
+    if (!text) { roster_status(); return; }
+    snprintf(status, sizeof status, "Chat: %s_  (Enter kirim, Esc batal)", text);
+    status_dirty = 1;
 }
 
 static uint32_t ram_hash(void) {
@@ -304,6 +404,95 @@ static uint32_t ram_hash(void) {
     return machine_hash(h);         /* the second machine's too, the farmers apart */
 }
 
+
+/* ------------------------------------------------------------------ sidecar (stage 3)
+ * Farmers 2-4's carried things between sessions, in <save_dir>/netplay-farmers.dat on the
+ * host only (text, versioned: a header line, then "farmer N <hex>" with the 0x6C carried
+ * bytes). The host loads it before the lobby, sends it to every guest in the handshake
+ * (FARMERS line, before START) so all copies apply it identically when each farmer is first
+ * placed (p2.c, which also takes matching things out of the storages so nothing is twice),
+ * and writes it back when the diary screen opens, a farmer leaves, or the session ends.
+ * Guests never write it: their save_dir is a copy of the host's cards. */
+static uint8_t sidecar[3][P2_CARRIED_SIZE];
+
+static int carried_entries(const uint8_t *c) {
+    int n = 0;
+    for (int k = 0; k < P2_CARRIED_SIZE / 6; k++) if (c[k * 6] | c[k * 6 + 1]) n++;
+    return n;
+}
+
+static void sidecar_path(char *out, size_t n) {
+    snprintf(out, n, "%s/netplay-farmers.dat", g_cfg.save_dir);
+}
+
+void netplay_sidecar_write(void) {
+    if (role != 1 || !active) return;      /* only the host, only in a session */
+    uint8_t snap[3][P2_CARRIED_SIZE];
+    p2_carried_snapshot(snap);
+    memcpy(sidecar, snap, sizeof sidecar);
+    char path[1200], tmp[1240];
+    sidecar_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) { LOGI("netplay: sidecar tidak bisa ditulis (%s)", path); return; }
+    fprintf(f, "HMBTN-FARMERS 1\n");
+    for (int i = 0; i < 3; i++) {
+        fprintf(f, "farmer %d ", i + 2);
+        for (int k = 0; k < P2_CARRIED_SIZE; k++) fprintf(f, "%02x", sidecar[i][k]);
+        fprintf(f, "\n");
+    }
+    fclose(f);
+    remove(path);
+    if (rename(tmp, path) != 0) { LOGI("netplay: sidecar tidak bisa diganti (%s)", path); return; }
+    LOGI("netplay: sidecar ditulis: petani 2=%d, 3=%d, 4=%d bawaan (%s)",
+         carried_entries(sidecar[0]), carried_entries(sidecar[1]), carried_entries(sidecar[2]), path);
+}
+
+static int hex_val(int c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+           c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static int sidecar_from_hex(const char *hex) {   /* 3 farmers x 0x6C bytes, hex */
+    if (strlen(hex) != 3u * P2_CARRIED_SIZE * 2u) return 0;
+    for (int i = 0; i < 3 * P2_CARRIED_SIZE; i++) {
+        int hi = hex_val((uint8_t)hex[i * 2]), lo = hex_val((uint8_t)hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        sidecar[0][i] = (uint8_t)(hi << 4 | lo);
+    }
+    return 1;
+}
+
+static void sidecar_apply(void) {
+    for (int i = 0; i < 3; i++) p2_set_pending_carried(i + 1, sidecar[i]);
+    LOGI("netplay: sidecar petani 2=%d, 3=%d, 4=%d bawaan (diterapkan saat petani pertama muncul)",
+         carried_entries(sidecar[0]), carried_entries(sidecar[1]), carried_entries(sidecar[2]));
+}
+
+static void sidecar_load(void) {          /* host, before the lobby */
+    char path[1200], line[512];
+    memset(sidecar, 0, sizeof sidecar);
+    sidecar_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) { LOGI("netplay: belum ada sidecar (%s), petani 2-4 mulai kosong", path); sidecar_apply(); return; }
+    int version = 0, ok = 0;
+    while (fgets(line, sizeof line, f)) {
+        int n;
+        char hex[2 * P2_CARRIED_SIZE + 1];
+        if (sscanf(line, "HMBTN-FARMERS %d", &version) == 1) ok = version == 1;
+        else if (ok && sscanf(line, "farmer %d %216s", &n, hex) == 2 && n >= 2 && n <= 4 &&
+                 strlen(hex) == 2u * P2_CARRIED_SIZE) {
+            for (int i = 0; i < P2_CARRIED_SIZE; i++) {
+                int hi = hex_val((uint8_t)hex[i * 2]), lo = hex_val((uint8_t)hex[i * 2 + 1]);
+                if (hi < 0 || lo < 0) break;
+                sidecar[n - 2][i] = (uint8_t)(hi << 4 | lo);
+            }
+        }
+    }
+    fclose(f);
+    if (!ok) { memset(sidecar, 0, sizeof sidecar); LOGI("netplay: sidecar tidak dikenal, diabaikan (%s)", path); }
+    sidecar_apply();
+}
 
 /* ------------------------------------------------------------------ start */
 static const char *card_name(char *out, size_t n, const char *dir, int b) {
@@ -412,9 +601,9 @@ static void set_nonblocking(sock_t s) {
 static int host_guest_handshake(sock_t s, int id, int bank, uint32_t me) {
     char line[1024];
     unsigned v = 0, h = 0;
-    char guest_room[32] = "";
+    char guest_room[32] = "", guest_name[16] = "";
     if (!recv_line_from(s, line, sizeof line, TIMEOUT_MS) ||
-        sscanf(line, "HMBTN-NETPLAY %u %x %31s", &v, &h, guest_room) < 2) return 0;
+        sscanf(line, "HMBTN-NETPLAY %u %x %31s %15s", &v, &h, guest_room, guest_name) < 2) return 0;
     if (room_code[0] && strcmp(guest_room, room_code)) {
         send_all_to(s, "ERR room\n", 9);
         set_status("Coop: seorang calon petani ditolak, kode room tidak sama");
@@ -454,6 +643,19 @@ static int host_guest_handshake(sock_t s, int id, int bank, uint32_t me) {
         if (!ok) return 0;
     }
     if (!recv_line_from(s, line, sizeof line, CARDS_TIMEOUT_MS) || strcmp(line, "READY")) return 0;
+    /* stage 3: the guest's name, sanitised again here (a guest need not be honest) */
+    names[id][0] = 0;
+    if (strcmp(guest_name, "-")) {
+        char clean[16];
+        snprintf(clean, sizeof clean, "%s", guest_name);
+        char keep[16];
+        snprintf(keep, sizeof keep, "%s", my_name);
+        netplay_set_name(clean);
+        snprintf(names[id], sizeof names[id], "%s", my_name);
+        snprintf(my_name, sizeof my_name, "%s", keep);
+    }
+    if (!names[id][0]) snprintf(names[id], sizeof names[id], "Petani%d", (id & 3) + 1);
+    LOGI("netplay: petani %d masuk sebagai %s", id + 1, names[id]);
     return 1;
 }
 
@@ -464,9 +666,14 @@ static int host_guest_handshake(sock_t s, int id, int bank, uint32_t me) {
 int netplay_start(int *bank, const char *guest_dir) {
     char line[1024];  /* the settings line alone is ~500 letters */
     int yes = 1;
+    session_frames = 0;
+    last_chat[0] = 0;
     for (int i = 0; i < MAX_PLAYERS; i++) {
         conns[i] = INVALID_SOCKET;
         player_gone[i] = 0;
+        ping_peer[i] = -1;
+        chat_next[i] = chat_total[i] = 0;
+        chat_id[i] = 0xFFFFFFFFu;
         upto[i] = -1;
         last_buttons[i] = 0;
         rx_n[i] = 0;
@@ -484,7 +691,8 @@ int netplay_start(int *bank, const char *guest_dir) {
         player_id = -1;
         if (!guest_connect()) { role = role && !g_quit ? role : 0; return 0; }
         setsockopt(conns[0], IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof yes);
-        snprintf(line, sizeof line, "HMBTN-NETPLAY %d %08x %s\n", NET_VERSION, me, room_code[0] ? room_code : "-");
+        snprintf(line, sizeof line, "HMBTN-NETPLAY %d %08x %s %s\n", NET_VERSION, me,
+                 room_code[0] ? room_code : "-", my_name[0] ? my_name : "-");
         if (!send_all_to(conns[0], line, (int)strlen(line)) ||
             !recv_line_from(conns[0], line, sizeof line, TIMEOUT_MS)) { drop_all("Coop: host tidak merespons"); return 0; }
         if (strncmp(line, "OK ", 3)) {
@@ -524,13 +732,32 @@ int netplay_start(int *bank, const char *guest_dir) {
         if (!send_all_to(conns[0], "READY\n", 6)) { drop_all("Coop: koneksi terputus"); return 0; }
         snprintf(g_cfg.save_dir, sizeof g_cfg.save_dir, "%s", guest_dir);
         set_status("Coop: menunggu petani lain masuk...");
-        if (!recv_line_from(conns[0], line, sizeof line, CARDS_TIMEOUT_MS) || strcmp(line, "START")) {
-            drop_all("Coop: host tidak memulai permainan");
-            return 0;
+        for (;;) {                  /* stage 3: the roster and the sidecar, then START */
+            if (!recv_line_from(conns[0], line, sizeof line, CARDS_TIMEOUT_MS)) {
+                drop_all("Coop: host tidak memulai permainan");
+                return 0;
+            }
+            if (!strcmp(line, "START")) break;
+            if (!strncmp(line, "NAMES ", 6)) {
+                char n0[16] = "", n1[16] = "", n2[16] = "", n3[16] = "";
+                sscanf(line + 6, "%15s %15s %15s %15s", n0, n1, n2, n3);
+                snprintf(names[0], sizeof names[0], "%s", n0);
+                snprintf(names[1], sizeof names[1], "%s", n1);
+                snprintf(names[2], sizeof names[2], "%s", n2);
+                snprintf(names[3], sizeof names[3], "%s", n3);
+            } else if (!strncmp(line, "FARMERS ", 8)) {
+                if (sidecar_from_hex(line + 8)) sidecar_apply();
+                else LOGI("netplay: sidecar dari host tidak valid, diabaikan");
+            } else {
+                drop_all("Coop: host tidak memulai permainan");
+                return 0;
+            }
         }
     } else {
         player_id = 0;
         player_count = want_players;
+        snprintf(names[0], sizeof names[0], "%s", my_name[0] ? my_name : "Petani1");
+        sidecar_load();             /* stage 3: farmers 2-4's things from last time */
         sock_t ls = host_listen();
         if (ls == INVALID_SOCKET) { role = role && !g_quit ? role : 0; return 0; }
         int joined = 1;
@@ -547,8 +774,23 @@ int netplay_start(int *bank, const char *guest_dir) {
             }
         }
         close_sock(ls);
-        for (int i = 1; i < player_count; i++)
-            if (!send_all_to(conns[i], "START\n", 6)) peer_gone(i, NULL);
+        {                           /* stage 3: the roster and the sidecar, before START */
+            char hex[3 * P2_CARRIED_SIZE * 2 + 16];
+            int n = snprintf(hex, sizeof hex, "FARMERS ");
+            for (int i = 0; i < 3 * P2_CARRIED_SIZE; i++)
+                n += snprintf(hex + n, sizeof hex - (size_t)n, "%02x", sidecar[0][i]);
+            snprintf(hex + n, sizeof hex - (size_t)n, "\n");
+            char roster[128];
+            int m = snprintf(roster, sizeof roster, "NAMES");
+            for (int i = 0; i < player_count; i++)
+                m += snprintf(roster + m, sizeof roster - (size_t)m, " %s", netplay_player_name(i));
+            snprintf(roster + m, sizeof roster - (size_t)m, "\n");
+            for (int i = 1; i < player_count; i++)
+                if (!send_all_to(conns[i], roster, (int)strlen(roster)) ||
+                    !send_all_to(conns[i], hex, (int)strlen(hex)) ||
+                    !send_all_to(conns[i], "START\n", 6))
+                    peer_gone(i, NULL);
+        }
         if (!any_guest_left()) { drop_all("Coop: semua petani terputus sebelum mulai"); return 0; }
     }
     for (int i = 0; i < MAX_PLAYERS; i++)
@@ -556,9 +798,7 @@ int netplay_start(int *bank, const char *guest_dir) {
     g_cfg.allow_fast_forward = 0;   /* Tab would only make the others wait */
     active = 1;
     atexit(netplay_quit);           /* the game quits with exit(): tell the others */
-    snprintf(line, sizeof line, "Coop: %d petani terhubung, kamu petani %d (delay %d frame)",
-             player_count, player_id + 1, delay);
-    set_status(line);
+    roster_status();                /* stage 3: every farmer's name, on every side */
     { extern int g_p2_online; g_p2_online = role; }   /* whose menu sounds are heard (p2.c) */
     return 1;
 }
@@ -587,24 +827,64 @@ static void got_msg(int conn, const uint8_t *m) {
         send_msg_to(conn, MSG_PONG, 0, f, v);   /* echo the sender's timestamp straight back */
     } else if (m[0] == MSG_PONG) {
         int rtt = (int)(uint32_t)((uint32_t)now_ms() - v);
-        if (rtt >= 0 && rtt < 10000)
+        if (rtt >= 0 && rtt < 10000) {
             ping_ms = ping_ms < 0 ? rtt : (ping_ms * 3 + rtt) / 4;
+            int id = role == 1 ? conn : 0;      /* stage 3: whose link this measures */
+            ping_peer[id] = ping_peer[id] < 0 ? rtt : (ping_peer[id] * 3 + rtt) / 4;
+        }
+    } else if (m[0] == MSG_PINGTABLE) {
+        if (role == 2) {            /* the host's table: guests' pings, a byte each (255 = ?) */
+            for (int i = 1; i < MAX_PLAYERS; i++) {
+                int p = (int)(v >> (8 * (i - 1))) & 255;
+                ping_peer[i] = p == 255 ? -1 : p;
+            }
+        }
+    } else if (m[0] == MSG_CHAT) {
+        int id = buttons & 3, chunk = buttons >> 2 & 15, chunks = buttons >> 6 & 15;
+        if (role == 1) {            /* a guest only speaks for itself, as with EMOTE */
+            id = conn;
+            broadcast(conn, MSG_CHAT, (uint16_t)(id | chunk << 2 | chunks << 6), f, v);
+        }
+        if (id < 0 || id >= player_count || id == player_id || chunks < 1 || chunks > 15 ||
+            chunk >= chunks)
+            return;
+        if (chat_id[id] != f || chunk == 0) {
+            chat_id[id] = f;
+            chat_next[id] = 0;
+            chat_total[id] = chunks;
+            chat_buf[id][0] = 0;
+        }
+        if (chunk != chat_next[id] || chunks != chat_total[id]) return;   /* out of order: drop */
+        int at = (int)strlen(chat_buf[id]);
+        for (int i = 0; i < 4; i++) {
+            int ch = (int)(v >> (i * 8)) & 255;
+            if (ch >= 32 && ch < 127 && at < 60) chat_buf[id][at++] = (char)ch;
+        }
+        chat_buf[id][at] = 0;
+        chat_next[id]++;
+        if (chunk == chunks - 1) {
+            snprintf(last_chat, sizeof last_chat, "%s: %s", netplay_player_name(id), chat_buf[id]);
+            char t[160];
+            snprintf(t, sizeof t, "Chat %s", last_chat);
+            set_status(t);
+            chat_id[id] = 0xFFFFFFFFu;
+        }
     } else if (m[0] == MSG_EMOTE) {
         int id = (int)(v >> 8);
         if (role == 1) { id = conn; broadcast(conn, MSG_EMOTE, 0, 0, (v & 3) | (uint32_t)id << 8); }
-        char t[96];
-        snprintf(t, sizeof t, "Coop: petani %d: %s", id + 1, emote_text((int)v));
+        char t[128];
+        snprintf(t, sizeof t, "Coop: %s: %s", netplay_player_name(id), emote_text((int)v));
         set_status(t);
     } else if (m[0] == MSG_BYE) {
         if (role == 1) {
-            char t[96];
-            snprintf(t, sizeof t, "Coop: petani %d keluar, yang lain lanjut", conn + 1);
+            char t[128];
+            snprintf(t, sizeof t, "Coop: %s keluar, yang lain lanjut", netplay_player_name(conn));
             peer_gone(conn, t);
         } else if ((int)v == 0) {
             drop_all("Coop: host keluar (main sendiri)");
         } else if ((int)v < MAX_PLAYERS) {
-            char t[96];
-            snprintf(t, sizeof t, "Coop: petani %d keluar, yang lain lanjut", (int)v + 1);
+            char t[128];
+            snprintf(t, sizeof t, "Coop: %s keluar, yang lain lanjut", netplay_player_name((int)v));
             peer_gone((int)v, t);
         }
     }
@@ -681,6 +961,9 @@ static int all_inputs_in(int frame) {
  * the OR of everyone's when the second farmer is off, as before. */
 uint16_t netplay_frame(int frame, uint16_t local) {
     if (!active) return local;
+    session_frames++;
+    if (session_frames == 120 && pending_chat[0]) netplay_send_chat(pending_chat);
+    if (session_frames == 180 && pending_emote >= 0) netplay_send_emote(pending_emote);
     if (frame % HASH_EVERY == 0) {     /* the state at the start of this frame, the same everywhere */
         int k = (frame / HASH_EVERY) % HASH_SLOTS;
         local_hash[k] = ram_hash();
@@ -693,8 +976,20 @@ uint16_t netplay_frame(int frame, uint16_t local) {
     inputs[player_id][(frame + delay) % RING] = local;
     upto[player_id] = frame + delay;
     broadcast(-1, MSG_INPUT, local, (uint32_t)(frame + delay), (uint32_t)player_id);
-    if (frame % HASH_EVERY == HASH_EVERY / 2)    /* once a second, between the hashes */
-        broadcast(-1, MSG_PING, 0, (uint32_t)frame, (uint32_t)now_ms());
+    if (frame % HASH_EVERY == HASH_EVERY / 2) {  /* once a second, between the hashes */
+        if (role == 1) {            /* stage 3: one ping per guest, so each is measured */
+            for (int i = 1; i < player_count; i++)
+                if (!player_gone[i]) send_msg_to(i, MSG_PING, 0, (uint32_t)frame, (uint32_t)now_ms());
+            uint32_t table = 0;     /* ... and the table to everyone, for the guests' status */
+            for (int i = 1; i < MAX_PLAYERS; i++) {
+                int p = player_gone[i] || ping_peer[i] < 0 ? 255 : ping_peer[i] > 254 ? 254 : ping_peer[i];
+                table |= (uint32_t)p << (8 * (i - 1));
+            }
+            broadcast(-1, MSG_PINGTABLE, 0, (uint32_t)frame, table);
+        } else {
+            broadcast(-1, MSG_PING, 0, (uint32_t)frame, (uint32_t)now_ms());
+        }
+    }
     int waited = 0;
     static int waiting_shown;
     uint64_t t0 = now_ms();
@@ -716,17 +1011,11 @@ uint16_t netplay_frame(int frame, uint16_t local) {
     pump();
     if (waiting_shown && active) {
         waiting_shown = 0;
-        char t[96];
-        snprintf(t, sizeof t, "Coop: %d petani terhubung lagi (delay %d frame)", player_count, delay);
-        set_status(t);
+        roster_status();
     }
     if (frame >= HASH_EVERY) check_hash((frame / HASH_EVERY) * HASH_EVERY);
-    if (active && !desynced && ping_ms >= 0 && frame % 120 == 0) {
-        char t[96];
-        snprintf(t, sizeof t, "Coop: %d petani, kamu petani %d (delay %d frame, ping %d ms)",
-                 player_count, player_id + 1, delay, ping_ms);
-        set_status(t);
-    }
+    if (active && !desynced && session_frames % 240 == 0)
+        roster_status();            /* stage 3: names + ping per farmer, every few seconds */
     if (!active) return local;
     for (int id = 0; id < MAX_PLAYERS; id++)
         last_buttons[id] = (frame < delay || (player_gone[id] && frame > upto[id])) ? 0 : inputs[id][frame % RING];
@@ -739,6 +1028,7 @@ uint16_t netplay_frame(int frame, uint16_t local) {
 }
 
 void netplay_quit(void) {
+    netplay_sidecar_write();        /* stage 3: farmers 2-4's things, before everyone leaves */
     if (active) broadcast(-1, MSG_BYE, 0, 0, (uint32_t)player_id);
     for (int i = 0; i < MAX_PLAYERS; i++)
         if (conns[i] != INVALID_SOCKET) {
