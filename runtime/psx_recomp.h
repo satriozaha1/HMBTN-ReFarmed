@@ -262,7 +262,9 @@ void p2_draw(CPU *c);
 void p2_tick(CPU *c);
 void savestate_point(CPU *c);     /* the top of the game's frame loop (80011C80): a save state is made / put back (savestate.c) */
 void machine_farm_frame(CPU *c);  /* the farm's frame begins: the second machine parks / is taken up (machine.c) */
-int p2_way_out(CPU *c);           /* p2.c: the second machine's farmer 2 does not leave the farm */
+int p2_way_out(CPU *c);           /* p2.c: stage 4, ways out open to every farmer */
+int p2_event_start(CPU *c);       /* p2.c: stage 4, story events are farmer 1's */
+int p2_event_new(CPU *c);         /* p2.c: ... and are not new for the other farmers */
 void p2view_frame(CPU *c);      /* entry of the farm's frame: run once more for farmer 2's window (p2view.c) */
 extern int g_view2_run;         /* ... while that run goes */
 void p2_tick_begin(void);

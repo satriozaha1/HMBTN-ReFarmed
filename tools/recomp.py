@@ -889,9 +889,9 @@ MODULE_SITE_HOOKS['GF_FARM'].update({0x800F7A04: 'R[4] = fridge_menu_places(R[4]
 MODULE_ENTRY_HOOKS['GF_FARM'][0x80108A24] = 'if (fridge_tv_skip()) return;'
 # ... and Zack brings it, borrowing a kitchen thing's delivery (farm events 290-297, runtime/fridge.c):
 # the event done (800F1AE0), its condition (80104EC8), the event started (800F12D0), the thing given
-MODULE_ENTRY_HOOKS['GF_FARM'][0x800F1AE0] = 'if (fridge_zack_new(c)) return;'
+MODULE_ENTRY_HOOKS['GF_FARM'][0x800F1AE0] = 'if (p2_event_new(c)) return; if (fridge_zack_new(c)) return;'
 MODULE_ENTRY_HOOKS['GF_FARM'][0x80104EC8] = 'if (fridge_zack_cond(c)) return;'
-MODULE_ENTRY_HOOKS['GF_FARM'][0x800F12D0] = 'fridge_zack_start(R[4]);'
+MODULE_ENTRY_HOOKS['GF_FARM'][0x800F12D0] = 'if (p2_event_start(c)) return; fridge_zack_start(R[4]);'
 MODULE_ENTRY_HOOKS['GF_FARM'][0x800E9D28] = 'if (fridge_zack_give(c)) return;'
 MODULE_ENTRY_HOOKS['GF_FARM'][0x80108B8C] = 'if (fridge_tv_seen_now()) return;'
 MODULE_ENTRY_HOOKS['GF_FARM'][0x801176BC] = 'if (fridge_phone_buy(c)) return;'

@@ -226,8 +226,8 @@ static int inside;
  * same area as extra farmers. A farmer in another machine is away here (F[].gone bit 1: not
  * placed, not drawn, no turn); bit 0 of gone is a farmer whose player left. */
 static int host_id;
-/* on the farm (its map, or a building entered from it): farmer 2 is on its own there only. The farm's
- * map is the one with its ways out (0020, 0048); taking one of them leaves the farm */
+/* on the farm (its map, or a building entered from it): kept in the state for savestate
+ * compatibility; fork stage 4 parts in any area, so nothing gates on it any more */
 static int on_farm = 1;
 static uint32_t doors_before;   /* the frame's door state (800A0490) when the farm's tick began */
 #define FRAME_STATE 0x800A0490u
@@ -957,20 +957,8 @@ static int flying(void) {
  * 0100 / 0080, as 800BDCE8 finds them; +8 the way the farmer must face, +10 where it goes) */
 /* the farm's ways out to the town (0020) and the mountain (0048), +10 99 like the buildings' doors
  * out: farmer 2 is on its own on the farm only (the player takes it) */
-static int way_out(uint32_t e) {
+static int __attribute__((unused)) way_out(uint32_t e) {  /* kept: the ways out's mark */
     return (int16_t)MEM_R16(e + 10) == 99 && (MEM_R16(e + 2) == 0x20 || MEM_R16(e + 2) == 0x48);
-}
-
-/* the player (in its place) is in the box of one of the farm's ways out */
-static int player_on_way_out(void) {
-    int32_t x = (int32_t)MEM_R32(POS), z = (int32_t)MEM_R32(POS + 8);
-    for (uint32_t i = 0; i < TRIGGERS_N; i++) {
-        uint32_t e = TRIGGERS + i * 44;
-        if (MEM_R16(e + 2) == 0xFFFF || !way_out(e)) continue;
-        if ((int16_t)MEM_R16(e + 14) < x && x < (int16_t)MEM_R16(e + 20) &&
-            (int16_t)MEM_R16(e + 18) < z && z < (int16_t)MEM_R16(e + 24)) return 1;
-    }
-    return 0;
 }
 
 static int on_trigger(void) {
@@ -978,7 +966,8 @@ static int on_trigger(void) {
     for (uint32_t i = 0; i < TRIGGERS_N; i++) {
         uint32_t e = TRIGGERS + i * 44;
         if (MEM_R16(e + 2) == 0xFFFF || (MEM_R16(e) & (0x6008 | 0x100 | 0x80))) continue;
-        if (way_out(e)) continue;
+        /* fork stage 4: the ways out count too: an extra farmer parts through one alone,
+         * and a machine's player taking one leaves the farmers with it behind */
         int32_t box[4];             /* wider with doorreach, as 800BDCE8 sees it (fixes.c) */
         door_box(e, box);
         if (box[0] < x && x < box[2] && box[1] < z && z < box[3]) return 1;
@@ -1051,7 +1040,7 @@ static void turn(CPU *c) {
     thrown_by_p2 |= flying() & ~was_flying;
     /* farmer 2 at a door: would the player's state routine take it through? Asked with
      * everything put back after (machine_hold); through: the machines part (machine.c) */
-    if (!took && g_split && on_farm && on_trigger()) {
+    if (!took && g_split && on_trigger()) {   /* stage 4: parting in any area, not only the farm */
         machine_hold();
         c->r[4] = PLAYER;
         c->r[29] = sp;
@@ -1127,13 +1116,9 @@ void p2_tick(CPU *c) {
      * in another machine (machine.c) */
     if (g_split && !exchanged && !owner_idx && !doors_before && MEM_R32(FRAME_STATE))
         machine_split_player();
-    /* ... a way out of the farm (the town, the mountain): farmer 1 leaves, and every farmer in
-     * another machine comes back to go along (machine.c) */
-    if (!g_view2_run && !doors_before && MEM_R32(FRAME_STATE) && player_on_way_out() && g_split && !g_machine)
-        machine_bring_back();
-    /* on the farm or in one of its buildings: only there do the farmers part, so farmer 2 is on its
-     * own there only; it never takes a way out alone (p2_way_out). (The ways out were the farm's mark
-     * once, but the map past one has them too: the farmers parted in the town) */
+    /* fork stage 4: a way out (the town, the mountain) is a door like any other: farmer 1
+     * taking one leaves the farmers apart where they are (no machine_bring_back), and a
+     * farmer apart takes one alone. Meeting again is join_detect's, on the same map. */
     if (!g_view2_run) {
         uint16_t k = MEM_R16(AREA_KIND);
         on_farm = !MEM_R32(FRAME_STATE) && (k == 1 || k == 2 || k == 5 || k == 6 || k == 40);
@@ -1685,29 +1670,48 @@ void p2_come_back_id(const uint8_t *b, const uint8_t *bf, int id, int beside, in
     cur = 1;
 }
 
-/* entry of the doors routine (800CD9A0): in another machine its farmer is the player, and does
- * not take the farm's ways out alone either (it went to the town; the game froze there once).
- * 1: answered "nothing here" (2, as the routine answers where there is no door: 0 is "busy", and
- * farmer 2 stood still at the way out) */
+/* entry of the doors routine (800CD9A0): fork stage 4 lets a farmer apart take a way out
+ * alone (the town, the mountain), so nothing is refused here any more. The hook stays so
+ * the generated code need not change shape; 0 = run the routine as the game wrote it. */
 int p2_way_out(CPU *c) {
-    if (!host_id) return 0;
-    int32_t x = (int32_t)MEM_R32(POS), z = (int32_t)MEM_R32(POS + 8);
-    for (uint32_t i = 0; i < TRIGGERS_N; i++) {
-        uint32_t e = TRIGGERS + i * 44;
-        if (MEM_R16(e + 2) == 0xFFFF || !way_out(e)) continue;
-        if ((int16_t)MEM_R16(e + 14) < x && x < (int16_t)MEM_R16(e + 20) &&
-            (int16_t)MEM_R16(e + 18) < z && z < (int16_t)MEM_R16(e + 24)) {
-            c->r[2] = 2;
-            return 1;
-        }
-    }
+    (void)c;
     return 0;
+}
+
+/* fork stage 4: story events are farmer 1's. The game's own mark: event ids under 300
+ * are the story/area events (800F12D0 treats them apart; Zack's deliveries are 290-298),
+ * and 800F1AE0 answers whether such an event is still new (its done-flag is 251 + id in
+ * the flags at 8006C870, which world-sync does not merge: machine 0's copy is the only
+ * one that can start an event, so a stale copy apart cannot double one). In a machine
+ * whose player is not farmer 1, or in an extra farmer's turn/menu, an event is answered
+ * as the game answers a refused one: start (800F12D0) returns 1, new (800F1AE0) returns
+ * 0. Normal NPC talks and shop menus are not these events and stay open to everyone;
+ * every start is logged with whose machine/turn it was, so that stays measured. */
+static int event_blocked(uint32_t ev) {
+    if (!g_p2_enabled || g_view2_run || (ev & 0xFFFFu) >= 300) return 0;
+    return host_id != 0 || inside || (exchanged && owner_idx);
+}
+int p2_event_start(CPU *c) {
+    uint32_t ev = c->r[4];
+    if (!g_p2_enabled || g_view2_run) return 0;
+    int blocked = event_blocked(ev);
+    LOGI("event: start %u machine %d host_farmer %d inside %d exchanged %d owner %d frame %llu%s",
+         ev & 0xFFFFu, g_machine, host_id, inside, exchanged, owner_idx,
+         (unsigned long long)frame_count(), blocked ? " BLOCKED (not farmer 1)" : "");
+    if (!blocked) return 0;
+    c->r[2] = 1;                        /* refused, as 800F12D0 itself refuses */
+    return 1;
+}
+int p2_event_new(CPU *c) {
+    if (!event_blocked(c->r[4])) return 0;
+    c->r[2] = 0;                        /* not new: it does not happen for this farmer */
+    return 1;
 }
 
 /* this machine's player is at a door that the farmers with it may stay behind (machine.c keeps
  * the farm's frame's start, in case the player goes through): a farmer here beside it, free */
 int p2_player_at_door(void) {
-    if (!g_p2_enabled || exchanged || owner_idx || trade_who || !on_farm || !on_trigger()) return 0;
+    if (!g_p2_enabled || exchanged || owner_idx || trade_who || !on_trigger()) return 0;
     for (int f = 1; f < p2_farmer_count(); f++)
         if (farmer_active(f) && F[f].f_placed) return 1;
     return 0;

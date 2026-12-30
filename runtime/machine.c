@@ -36,8 +36,10 @@
  * kept while the player was at the door (machine_split_player). Meeting: when two machines are
  * on the same map, no door being taken and no menu or talk in the one that joins, that machine
  * parks at its next farm's frame and its farmers come back into the other machine where they
- * are. Farmer 1 taking a way out of the farm brings every farmer back to go along
- * (machine_bring_back); a farmer apart never takes a way out alone (p2_way_out). */
+ * are. Fork stage 4: a way out (the town, the mountain) is a door like any other in any
+ * area: a farmer apart takes one alone, and a machine's player taking one leaves the
+ * farmers with it behind (machine_split_player); nobody is brought back any more
+ * (machine_bring_back is kept unused). Story events are farmer 1's (p2.c). */
 #include "psx.h"
 #include "gpu.h"
 #include "gte.h"
@@ -852,9 +854,9 @@ void machine_split_request(int id) {
          (unsigned long long)frame_count());
 }
 
-/* farmer 1 takes a way out of the farm while farmers are apart (p2.c): their machines park at
- * their next farm's frame and they come back, to be placed beside farmer 1 where it arrives
- * (a farmer apart is on the farm only) */
+/* upstream: farmer 1 taking a way out brought every farmer back to go along. Fork stage 4
+ * does not call this any more (farmers apart stay where they are); kept for the join-beside
+ * path's sake and so the change stays easy to undo. */
 void machine_bring_back(void) {
     if (!started || g_machine || g_view2_run || !any_apart()) return;
     for (int m = 1; m < nmachines; m++) {
